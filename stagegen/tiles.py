@@ -438,22 +438,30 @@ def parse_sequence(text: str) -> list[tuple[int, int, bool]]:
 
 
 def sequence_state(
-    stage: SourceStage, ranges: list[Range], cuts: list[Cut], cfg: TileSearchConfig, seq: list[tuple[int, int, bool]]
+    stage: SourceStage,
+    ranges: list[Range],
+    cuts: list[Cut],
+    cfg: TileSearchConfig,
+    seq: list[tuple[int, int, bool]],
+    ends_inside: bool = False,
 ) -> tuple[TState, list[str]]:
     """The layout for a given piece sequence (instead of the search).
 
     Hard errors raise ValueError (unknown piece, wrong ends, too many uses);
     soft limits (kink, grade, width, clearance) come back as warnings: a given
-    sequence is the player's choice and is built anyway.
+    sequence is the player's choice and is built anyway. ends_inside (mixed
+    levels): start and finish pieces of a level may also sit inside the
+    sequence (e.g. one stage after another); its first piece starts at a
+    start, its last ends at a finish.
     """
     by_ab = {(r.a, r.b): r for r in ranges}
     last = len(cuts) - 1
     warns = []
     if not seq:
         raise ValueError("sequence: empty")
-    if seq[0][0] != 0 or seq[0][2]:
+    if cuts[seq[0][0]].kind != "start" or seq[0][2]:
         raise ValueError("sequence: must start with the start piece 0-N (forwards)")
-    if seq[-1][1] != last or seq[-1][2]:
+    if cuts[seq[-1][1]].kind != "finish" or seq[-1][2]:
         raise ValueError(f"sequence: must end with the finish piece N-{last} (forwards)")
     st = None
     for k, (a, b, rev) in enumerate(seq):
@@ -465,7 +473,7 @@ def sequence_state(
             )
         if rev and (cuts[a].kind != "cross" or cuts[b].kind != "cross"):
             raise ValueError(f"sequence: {a}-{b} contains the start or finish, it cannot be reversed")
-        if 0 < k < len(seq) - 1 and (a == 0 or b == last):
+        if 0 < k < len(seq) - 1 and (cuts[a].kind == "start" or cuts[b].kind == "finish") and not ends_inside:
             raise ValueError(f"sequence: {a}-{b} contains the start or finish, only allowed at the ends")
         if st is None:
             pts = r.seg.points(False)
@@ -492,7 +500,7 @@ def sequence_state(
         layer = _layer_for(st, r, cuts, cfg.max_uses)
         if layer is None:
             raise ValueError(f"sequence: piece {a}-{b} would use a tile more than {cfg.max_uses}x (raise max uses)")
-        if b == last and layer != 0:
+        if cuts[b].kind == "finish" and layer != 0 and not ends_inside:
             raise ValueError("sequence: the finish piece's tiles are already used (it must be their first use)")
         placed = _place(r, rev, cuts, st, cfg, smooth=True)
         if placed is None:

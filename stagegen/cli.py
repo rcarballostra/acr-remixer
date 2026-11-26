@@ -102,6 +102,14 @@ def _segments(a) -> int:
 REPEAT_CAUTION_RALLIES = ("Greece", "Sweden", "MonteCarlo")
 
 
+def _short(level: str) -> str:
+    """'WalesS3HafrenNorth' -> 'HafrenNorth' (the stage part of a level name)."""
+    import re
+
+    m = re.match(r"[A-Z][a-z]+(?:[A-Z][a-z]+)?S\d+(.*)$", level)
+    return m.group(1) if m and m.group(1) else level
+
+
 def _pretty(level: str) -> str:
     """WalesS4HafrenSouth -> Hafren South"""
     import re
@@ -197,8 +205,36 @@ def _build_wp(a, paks: str) -> int:
     # a given sequence or share code may name any piece between two crossings
     # (shorter ones too: the player chose it, or it was built with a smaller
     # --min-piece); the search keeps the shortest piece
-    named = bool(getattr(a, "share", None) or getattr(a, "sequence", None))
+    named = bool(getattr(a, "share", None) or getattr(a, "sequence", None) or getattr(a, "concat", False))
     ranges = make_ranges(st, grid, cuts, 2.0, 0.0 if named else cfg.min_len, cfg.max_len)
+    mix = None
+    if getattr(a, "mix", None):
+        # several levels of one rally as one source (experimental)
+        from .mix import combine
+
+        if not (getattr(a, "sequence", None) or getattr(a, "concat", False)):
+            print("error: mixing levels needs --sequence (with Level:a-b pieces) or --concat")
+            return 1
+        srcs = [ws] + [load_wp_source(fs, lv) for lv in a.mix]
+        grids = [grid] + [TileGrid.from_baked(W.read_baked_raw(Package(fs.read(s.baked)))[0]) for s in srcs[1:]]
+        mix = combine(srcs, grids, 2.0, 0.0, cfg.max_len)
+        st, cuts, ranges = mix.stage, mix.cuts, mix.ranges
+        if getattr(a, "concat", False):
+            from .mix import best_concat
+            from .tiles import sequence_state as _seq_state
+
+            cfg.max_uses = 99  # as for any given sequence: a level may cross its own tiles
+            seq, _, _, bounds = best_concat(mix, cfg, _seq_state)
+            print(f"concatenation: each level from/to its cuts {list(bounds)} (gentlest hand-overs)")
+            a.sequence = " ".join(
+                ("" if mix.cut_src[x] == 0 else _short(mix.level_of_cut(x)) + ":")
+                + f"{x - mix.cut_off[mix.cut_src[x]]}-{y - mix.cut_off[mix.cut_src[x]]}"
+                for x, y, _ in seq
+            )
+        print(
+            f"mixed levels: {', '.join(s.stage.name for s in srcs)} ({len(cuts)} cuts, {len(ranges)} pieces); "
+            f"sequence {a.sequence}"
+        )
     print(
         f"{st.name}: {(len(st.points) - 1) * 2 / 1000:.2f} km, {len(grid.tiles)} tiles of {grid.cell:.0f} m, "
         f"{len(cuts) - 2} usable tile crossings, {len(ranges)} candidate pieces"
@@ -226,7 +262,15 @@ def _build_wp(a, paks: str) -> int:
 
         cfg.max_uses = 99
         try:
-            best, warns = sequence_state(st, ranges, cuts, cfg, parse_sequence(a.sequence))
+            if mix is not None:
+                from .mix import assign_layers, parse_mixed_sequence
+
+                seq_ = parse_mixed_sequence(a.sequence, mix)
+                best, warns = sequence_state(st, ranges, cuts, cfg, seq_, ends_inside=True)
+                assign_layers(mix, list(best.chain()))
+            else:
+                seq_ = parse_sequence(a.sequence)
+                best, warns = sequence_state(st, ranges, cuts, cfg, seq_)
         except ValueError as e:
             print(f"error: {e}")
             return 1
@@ -234,7 +278,7 @@ def _build_wp(a, paks: str) -> int:
             print("warning:", w)
         short = [
             f"{x}-{y} ({cuts[y].s - cuts[x].s:.0f} m)"
-            for x, y, _ in parse_sequence(a.sequence)
+            for x, y, _ in seq_
             if cuts[y].s - cuts[x].s < TileSearchConfig.min_len and cuts[x].kind == cuts[y].kind == "cross"
         ]
         if short:
@@ -288,16 +332,22 @@ def _build_wp(a, paks: str) -> int:
     # the share code of exactly this stage (pieces by metres on the source route)
     from .sharecode import fingerprint, foliage_flags, from_states
 
-    share_code = from_states(
-        a.level,
-        list(reversed(list(best.chain()))),
-        cuts,
-        foliage_flags(
-            not getattr(a, "no_forest", False), not getattr(a, "no_grass", False), not getattr(a, "no_foliage", False)
-        ),
-        fingerprint(st),
-    )
-    print(f"share code: {share_code}")
+    if mix is None:
+        share_code = from_states(
+            a.level,
+            list(reversed(list(best.chain()))),
+            cuts,
+            foliage_flags(
+                not getattr(a, "no_forest", False),
+                not getattr(a, "no_grass", False),
+                not getattr(a, "no_foliage", False),
+            ),
+            fingerprint(st),
+        )
+        print(f"share code: {share_code}")
+    else:
+        share_code = ""  # share codes cover one level so far
+        print("share code: none (mixed levels)")
     out = _out_dir(a)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "layout.json"), "w") as f:
@@ -324,7 +374,8 @@ def _build_wp(a, paks: str) -> int:
             kind = f"custom {_seq_tag(a)}"
         else:
             kind = f"seed {a.seed}"
-        cfg.display_name = f"{_pretty(a.level)} · {kind} · {layout.length / 1000:.1f} km"
+        names = _pretty(a.level) + "".join(f" + {_pretty(lv)}" for lv in (getattr(a, "mix", None) or []))
+        cfg.display_name = f"{names} · {kind} · {layout.length / 1000:.1f} km"
         # how to build it again (stored with the installed stage: regenerate / load settings)
         cfg.build_params = {
             "level": a.level,
@@ -337,6 +388,7 @@ def _build_wp(a, paks: str) -> int:
             "grass": not getattr(a, "no_grass", False),
             "foliage": not getattr(a, "no_foliage", False),
             "code": share_code,
+            "mix": list(getattr(a, "mix", None) or []),
         }
     if getattr(a, "no_forest", False):
         cfg.forest = "hide"
@@ -356,7 +408,7 @@ def _build_wp(a, paks: str) -> int:
         setattr(cfg, k, val)
         print(f"  option {k} = {val!r}")
     cfg.join_shears = shears
-    rep = build_wp_stage(layout, best, cuts, grid, ws, paks, out, cfg)
+    rep = build_wp_stage(layout, best, cuts, grid, ws, paks, out, cfg, mix=mix)
     progress(0.99, "finishing")
     try:
         from .build.preview import render_collision
@@ -608,6 +660,16 @@ def main(argv=None):
         default=None,
         metavar="R2:...",
         help="rebuild the stage of a share code (sets the level, pieces and foliage; every build prints its own code)",
+    )
+    b.add_argument(
+        "--mix",
+        action="append",
+        default=None,
+        metavar="LEVEL",
+        help="experimental: also take pieces from this level of the same rally (pieces 'North:3-6' in --sequence)",
+    )
+    b.add_argument(
+        "--concat", action="store_true", help="experimental (with --mix): drive every level whole, one after the other"
     )
     sg = sub.add_parser("segments", help="list a level's pieces (for --sequence); --json for tools")
     sg.add_argument("--level", required=True)

@@ -51,6 +51,8 @@ from ..progress import progress, span
 from .foliage import hide_instances, move_hism
 from .hlod import mesh_world_bounds, transform_mesh
 from .zen_write import rewrite_package
+from ..mix import TILE_SRC, tile_key
+from ..mix import tile_src as split_tile_key
 
 SPLINES = ("CenterSpline", "IdealSpline", "LeftBorderSpline", "RightBorderSpline", "ContourSpline")
 SKIP_OWNERS = (
@@ -142,22 +144,42 @@ class PieceX:
     tiles: frozenset
     layer: int = 0  # 0: the original cells; k: the k-th copy of its cells (repeated tiles)
     shears: list = field(default_factory=list)  # join smoothing (stagegen/joins.py), world frame
+    src: int = 0  # source level (mixing; 0 = the host)
 
 
 class _Assign:
     """Source position -> piece (of one layer: within a layer every source
-    stretch belongs to at most one piece)."""
+    stretch belongs to at most one piece). Mixed levels: positions are looked
+    up on the route of the level the layer's cells come from (levels of one
+    rally overlap, the other route may be nearer)."""
 
-    def __init__(self, src_pts: np.ndarray, source_station: np.ndarray, pieces: list[PieceX], ext: float):
-        self.tree = cKDTree(src_pts[:, :2])  # XY is intentional for lateral ownership/clipping.
+    def __init__(
+        self,
+        src_pts: np.ndarray,
+        source_station: np.ndarray,
+        pieces: list[PieceX],
+        ext: float,
+        pt_rng=None,
+        layer_src=lambda layer: 0,
+    ):
+        self.rng = pt_rng or [(0, len(src_pts))]
+        # XY is intentional for lateral ownership/clipping.
+        self.trees = [cKDTree(src_pts[i0:i1, :2]) for i0, i1 in self.rng]
+        self.tree = self.trees[0]
         self.station = np.asarray(source_station, dtype=np.float64)
         if self.station.shape != (len(src_pts),):
             raise ValueError("source station array does not match source points")
         self.p = pieces
         self.ext = ext
+        self.layer_src = layer_src
+
+    def query(self, xy: np.ndarray, src: int = 0):
+        """(distance, index into the joined route) of the nearest point of level src's route."""
+        d, i = self.trees[src].query(np.atleast_2d(xy)[:, :2])
+        return d, i + self.rng[src][0]
 
     def __call__(self, xy: np.ndarray, ext: float | None = None, layer: int = 0):
-        d, idx = self.tree.query(np.atleast_2d(xy)[:, :2])
+        d, idx = self.query(xy, self.layer_src(layer))
         s = self.station[idx]
         k = np.full(len(s), -1)
         e = self.ext if ext is None else ext
@@ -351,6 +373,18 @@ def _occ_hit(raster, pts: np.ndarray) -> np.ndarray:
     return out
 
 
+def _host_twin(fs, n: str, foreign: str, host: str) -> str | None:
+    """The host level's twin of another level's runtime virtual texture or RVT
+    grass material (they read the level's ground colours, filled by a volume
+    in its main level, which a mixed stage does not have), None for others."""
+    if foreign not in n or not ("/VirtualTextures/" in n or "_RVT_" in n):
+        return None
+    for cand in (n.replace(foreign, host), n.replace(foreign, host).replace("Mound", "")):
+        if pkg_name_of_path_exists(fs, cand):
+            return cand
+    return None
+
+
 def pkg_name_of_path_exists(fs, pkg_name: str) -> bool:
     """Is there a package with exactly this name (e.g. an un-numbered base)?"""
     rel = pkg_name[len("/Game/") :] if pkg_name.startswith("/Game/") else None
@@ -455,14 +489,29 @@ def build_wp_stage(
     paks_dir: str,
     out_dir: str,
     cfg: WPConfig | None = None,
+    mix=None,
 ) -> WPReport:
+    """mix (stagegen.mix.Mix): pieces from several levels of one rally; ws is
+    the host (main level, route, tables), cuts and stations are mix's."""
     cfg = cfg or WPConfig()
     rep = WPReport()
     fs = base_game_fs(paks_dir)
-    src = ws.stage
+    src = ws.stage if mix is None else mix.stage
     source_station = src.station
     L_src = float(source_station[-1])
     lvl = src.name
+    # per source level (one without mixing): route point index range, station
+    # range, and which source each layer's cells come from
+    srcs = [ws] if mix is None else mix.sources
+    pt_rng = (
+        [(0, len(src.points))] if mix is None else [(i0, i0 + len(s.stage.points)) for i0, s in zip(mix.starts, srcs)]
+    )
+    s_ends = [(0.0, L_src)] if mix is None else list(zip(mix.s_off, mix.s_end))
+    L_host = s_ends[0][1]
+
+    def lsrc(layer: int) -> int:
+        return 0 if mix is None else mix.layer_src.get(layer, 0)
+
     fws = None
     if cfg.debug_foreign_level:
         from ..extract.real import load_wp_source
@@ -492,6 +541,7 @@ def build_wp_stage(
             s.rng.tiles,
             getattr(s, "layer", 0),
             [sh.shifted(offset) for sh in js[k]],
+            lsrc(getattr(s, "layer", 0)),
         )
         for k, s in enumerate(states)
     ]
@@ -525,7 +575,7 @@ def build_wp_stage(
     n_layers = 1 + max(pc.layer for pc in pieces)
     if n_layers > 1 and not cfg.own_level:
         raise ValueError("repeated tiles need an own level (copies of cells); not available with --override")
-    assign = _Assign(src.points, source_station, pieces, cfg.range_ext)
+    assign = _Assign(src.points, source_station, pieces, cfg.range_ext, pt_rng, lsrc)
     tile_pieces = {(pc.layer, t): j for j, pc in enumerate(pieces) for t in pc.tiles}  # (layer, tile) -> piece
     tile_piece = {t: j for (lay, t), j in tile_pieces.items() if lay == 0}
     new_cl = cl + offset
@@ -535,17 +585,25 @@ def build_wp_stage(
 
     def lat_ok(s, d, base):
         """Lateral limit; widened at the route ends, where start/finish areas sit off the spline."""
-        end = (np.asarray(s) <= 50) | (np.asarray(s) >= L_src - 50)
+        s = np.asarray(s)
+        end = np.zeros(s.shape, bool)
+        for s0, s1 in s_ends:  # every level's start and finish
+            end |= (np.abs(s - s0) <= 50) | (np.abs(s - s1) <= 50)
         return np.asarray(d) <= np.where(end, max(base, cfg.end_radius), base)
 
     # Voronoi ownership on the *new* layout: after moving, a triangle/prop of
     # piece j is kept only if j's road is (about) the nearest road to it, so
     # no piece reaches over another piece's road.
     piece_new = []
+    piece_new_z = []  # road height at those points (the road surface is kept out of seam blending)
     for j, pc in enumerate(pieces):
-        i0 = max(0, int(np.searchsorted(source_station, pc.sa, side="left")) - 1)
-        i1 = min(len(src.points) - 1, int(np.searchsorted(source_station, pc.sb, side="right")))
-        piece_new.append(to_new(j, src.points[i0 : i1 + 1])[:, :2])
+        r0, r1 = pt_rng[pc.src]  # within the piece's own level (mixing: never the previous level's end)
+        i0 = max(r0, int(np.searchsorted(source_station, pc.sa, side="left")) - 1)
+        i1 = min(r1 - 1, int(np.searchsorted(source_station, pc.sb, side="right")))
+        P_road = to_new(j, src.points[i0 : i1 + 1])
+        piece_new.append(P_road[:, :2])
+        piece_new_z.append(P_road[:, 2])
+    ROAD_HALF = float(np.median(src.width)) / 2 + 1.0
     tree_new_all = cKDTree(np.vstack(piece_new))
     tree_new = [cKDTree(p) for p in piece_new]
     piece_box = [(p.min(0), p.max(0)) for p in piece_new]  # XY bounding box of each piece's road
@@ -573,6 +631,7 @@ def build_wp_stage(
                 # in k's source frame (rigid part; the join smoothing moves a few metres at most)
                 src_xy = (q[m_] - pk_.t[:2]) @ pk_.R[:2, :2]
                 g = grid.of(src_xy)
+                g[:, 0] += TILE_SRC * pk_.src  # mixed levels: tile keys carry the source
                 ok[np.flatnonzero(m_)] = ~np.isin(g[:, 0] * 100_000 + g[:, 1], tile_code[k])
         return ok
 
@@ -596,7 +655,7 @@ def build_wp_stage(
 
     def along(p_m, rot, idx):
         """Keep the relative position along the route (fraction of length), facing the same way."""
-        s_new = source_station[idx] / L_src * new_s[-1]
+        s_new = source_station[idx] / L_host * new_s[-1]  # the host's route actors (start .. finish)
         j = min(int(np.searchsorted(new_s, s_new)), len(new_cl) - 1)
         dh = new_head[j] - src_head[idx]
         off = (p_m[:2] - src.points[idx, :2]) @ rot_z(dh)[:2, :2].T
@@ -611,11 +670,36 @@ def build_wp_stage(
     bpk = Package(fs.read(ws.baked))
     bf = W.read_baked_full(bpk)
     meshes = bf.meshes
+    # collision meshes of every level, (source, mesh); the other levels'
+    # reference the host's package (they are written into its baked data)
+    src_meshes = [(0, m) for m in meshes]
+    if mix is not None:
+        from ..mix import remap_baked_meshes
+
+        groups = {k for k, _, _ in bf.list0_hdr}
+        for k_src in range(1, len(srcs)):
+            fpk_ = Package(fs.read(srcs[k_src].baked))
+            fm_, miss_ = remap_baked_meshes(
+                fpk_, bpk, W.read_baked_full(fpk_).meshes, lvl, groups, bf.list0_hdr[0][0] if bf.list0_hdr else 8
+            )
+            src_meshes += [(k_src, m) for m in fm_]
+            rep.checks.append(
+                f"mixed: {len(fm_)} collision meshes of {srcs[k_src].stage.name}"
+                + (f"; physical materials the host lacks (PM_WallBasic instead): {sorted(miss_)}" if miss_ else "")
+            )
+
+    def mesh_tile(k_src, m):
+        """Mixed tile key of a track tile's collision mesh, None for others."""
+        mt_ = re.search(rb"Track(\d\d)(\d\d)", m.soft_sub)
+        return tile_key(k_src, (int(mt_.group(1)), int(mt_.group(2)))) if mt_ else None
+
     tile_v = np.vstack(
         [m.vertices[::4, [0, 2, 1]] for m in meshes if re.search(rb"Track\d{4}", m.soft_sub) and len(m.vertices)]
     )
     dcov, _ = cKDTree(tile_v[:, :2]).query(src.points[:, :2])
     uncovered = dcov > 15.0
+    for i0_, i1_ in pt_rng[1:]:
+        uncovered[i0_:i1_] = False  # other levels: their start areas' backdrop is not brought along
     # Dilate uncovered samples by a physical +/-40 m station window.
     lo_idx = np.searchsorted(source_station, source_station - 40.0, side="left")
     hi_idx = np.searchsorted(source_station, source_station + 40.0, side="right")
@@ -647,16 +731,14 @@ def build_wp_stage(
     # beside the road (one source spot is a hillside, the other a valley). Near
     # each ownership boundary, vertices are pulled towards the mean of both
     # surfaces (weight 1 at the boundary, 0 at seam_width into the own piece).
-    s_tree_src = cKDTree(src.points[:, :2])
     surf = {}
     for j, pc in enumerate(pieces):
         pts = []
-        for m in meshes:
-            mt = re.search(rb"Track(\d\d)(\d\d)", m.soft_sub)
-            if not (mt and len(m.vertices)) or (int(mt.group(1)), int(mt.group(2))) not in pc.tiles:
+        for k_src, m in src_meshes:
+            if k_src != pc.src or not len(m.vertices) or mesh_tile(k_src, m) not in pc.tiles:
                 continue
             U = m.vertices[:, [0, 2, 1]].astype(np.float64)
-            _, ix = s_tree_src.query(U[:, :2])
+            _, ix = assign.query(U[:, :2], k_src)
             s_ = source_station[ix]
             U = U[(s_ >= pc.sa - 150) & (s_ <= pc.sb + 150)]
             pts.append(to_new(j, U))
@@ -738,7 +820,15 @@ def build_wp_stage(
             ok = np.isfinite(zb)
             idx = np.flatnonzero(near)[ok]
             dz[idx] += w[idx] * conf[ok] * (zb[ok] - P[idx, 2]) / 2.0
-        return dz
+        # the road surface itself stays where the route is (the spline does not
+        # move): pulling it towards the other piece's terrain (which beyond its
+        # end follows its own road on) lifted the road up to 7 m after a join
+        # between two levels; full blending from 10 m beside the road. Terrain
+        # above or below the road there (not road surface) is blended as before.
+        dz_road, i_road = tree_new[j].query(P[:, :2])
+        on_road = np.abs(P[:, 2] - piece_new_z[j][i_road]) < 0.6
+        keep_road = np.clip((dz_road - ROAD_HALF) / 10.0, 0.0, 1.0)
+        return np.where(on_road, dz * keep_road, dz)
 
     bd_re = re.compile(rf"SM_{lvl}Terrain\d{{4}}$")
     bd_pivot: dict[str, np.ndarray] = {}
@@ -746,8 +836,26 @@ def build_wp_stage(
     # ---- packages
     pk_paths = [ws.main] + ws.cells
     pkgs = {p: Package(fs.read(p)) for p in pk_paths}
+    pkg_src = {p: 0 for p in pk_paths}
+    # other levels: their cells that belong to no data layer (terrain, trees,
+    # scenery; a variant's gameplay actors and rally props stay behind)
+    foreign_cells: dict[int, list] = {}
+    foreign_actors: dict[int, set] = {}  # export names in those cells (their props' collision is kept)
+    if mix is not None:
+        from .wp_dup import data_layer_cells
+
+        for k_src in range(1, len(srcs)):
+            fw_ = srcs[k_src]
+            layered_ = data_layer_cells(fs.read(fw_.main))
+            foreign_cells[k_src] = [
+                c for c in fw_.cells if c not in fw_.route_cells and c.rsplit("/", 1)[1].split(".")[0] not in layered_
+            ]
+            for c in foreign_cells[k_src]:
+                pkgs[c] = Package(fs.read(c))
+                pkg_src[c] = k_src
+            foreign_actors[k_src] = {e.name for c in foreign_cells[k_src] for e in pkgs[c].exports}
     rules = learn_rules(pkgs.values())
-    tile_re = re.compile(rf"SM_{lvl}Track(\d\d)(\d\d)_GEN")
+    tile_re = re.compile(rf"SM_(?:{'|'.join(re.escape(s.stage.name) for s in srcs)})Track(\d\d)(\d\d)_GEN")
     # filler ground: the coarse backdrop terrain tiles become ground under the
     # whole new stage (reshaped below to its height field). Tiles that carry a
     # route stretch without track tiles (start/finish areas, roads attached to
@@ -956,7 +1064,7 @@ def build_wp_stage(
                 continue
             m = tile_re.match(owner)
             if m:
-                key = (int(m.group(1)), int(m.group(2)))
+                key = tile_key(pkg_src[path], (int(m.group(1)), int(m.group(2))))
                 tile_pivot[key] = c.loc.copy()
                 if (layer, key) in tile_pieces:
                     loc, rot = rigid_raw(tile_pieces[(layer, key)], p_m, c.rot)
@@ -1070,21 +1178,23 @@ def build_wp_stage(
                     )
         return n_moved
 
-    for k_pkg, (path, pk) in enumerate(pkgs.items()):
-        span(0.12, 0.45, k_pkg, len(pkgs), "moving actors and foliage")
-        process(path, pk, 0, payloads[path])
+    for k_pkg, path in enumerate(pk_paths):  # the host's own cells (layer 0)
+        span(0.12, 0.45, k_pkg, len(pk_paths), "moving actors and foliage")
+        process(path, pkgs[path], 0, payloads[path])
     # repeated tiles: every cell with something for a layer-k piece gets a copy
     # (not the main level, not the route/gameplay cells: those exist once)
     dup_payloads: dict[tuple, dict] = {}  # (cell path, layer) -> payloads
     dup_cells_ = [p for p in ws.cells if p not in ws.route_cells]
     for lay in range(1, n_layers):
-        for k_pkg, path in enumerate(dup_cells_):
+        # a layer's cells: copies of the host's, or (mixing) another level's
+        cells_ = dup_cells_ if lsrc(lay) == 0 else foreign_cells[lsrc(lay)]
+        for k_pkg, path in enumerate(cells_):
             span(
                 0.45,
                 0.55,
-                (lay - 1) * len(dup_cells_) + k_pkg,
-                (n_layers - 1) * len(dup_cells_),
-                "copying cells for repeated tiles",
+                (lay - 1) * len(cells_) + k_pkg,
+                (n_layers - 1) * len(cells_),
+                "copying cells for repeated tiles" if lsrc(lay) == 0 else "taking over the other level's cells",
             )
             payl: dict = {}
             if process(path, pkgs[path], lay, payl):
@@ -1237,7 +1347,7 @@ def build_wp_stage(
 
         def keep(cen_cm):
             w = (cen_cm + pivot_cm) / 100
-            d, idx = assign.tree.query(w[:, :2])
+            d, idx = assign.query(w[:, :2], pc.src)
             s = source_station[idx]
             return (
                 (s >= pc.sa - cfg.range_ext)
@@ -1259,9 +1369,12 @@ def build_wp_stage(
         if key not in tile_pivot:
             rep.checks.append(f"tile {key} has no actor")
             continue
-        stem = f"SM_{lvl}Track{key[0]:02d}{key[1]:02d}_"
+        k_src, (ty, tx) = split_tile_key(key)
+        lvl_k = srcs[k_src].stage.name  # the tile's own level (mixing)
+        gen_k = f"/{lvl_k}/GeneratedSplits/"
+        stem = f"SM_{lvl_k}Track{ty:02d}{tx:02d}_"
         for p in sorted(
-            x for x in fs.index if gen_dir in x and x.rsplit("/", 1)[-1].startswith(stem) and x.endswith(".uasset")
+            x for x in fs.index if gen_k in x and x.rsplit("/", 1)[-1].startswith(stem) and x.endswith(".uasset")
         ):
             mpk = Package(fs.read(p))
             mi = mesh_export_index(mpk)
@@ -1326,7 +1439,7 @@ def build_wp_stage(
 
     if cfg.hide_unused_tiles and not cfg.debug_no_clip:
         n_un = 0
-        for key in sorted(set(tile_pivot) - set(tile_piece)):
+        for key in sorted(k for k in set(tile_pivot) - set(tile_piece) if split_tile_key(k)[0] == 0):  # the host's
             stem = f"SM_{lvl}Track{key[0]:02d}{key[1]:02d}_"
             for p in sorted(
                 x for x in fs.index if gen_dir in x and x.rsplit("/", 1)[-1].startswith(stem) and x.endswith(".uasset")
@@ -1524,15 +1637,26 @@ def build_wp_stage(
         None,
     )
     n_sp = 0
-    for m in meshes:
+    for m_src, m in src_meshes:
+        # mixing: another level's meshes only for its own layers (no origin
+        # quad, service park or backdrop: those exist once, the host's)
+        my_layers = [lay for lay in range(n_layers) if lsrc(lay) == m_src]
+        if m_src and (b"OriginQuad" in m.soft_sub or re.search(rb"Terrain\d{4}", m.soft_sub)):
+            continue
         if b"OriginQuad" in m.soft_sub:
             out_meshes.append(m)
             continue
         if len(m.indices) < 3:
             continue
+        if m_src and not re.search(rb"Track\d{4}", m.soft_sub):
+            # its actor must be in a cell that was taken over (not in a left-out data-layer cell)
+            actor = m.soft_sub[4:].decode("latin-1").rstrip("\x00").rsplit(".", 1)[-1]
+            if actor not in foreign_actors[m_src]:
+                continue
         U = m.vertices[:, [0, 2, 1]]
         if (
-            sp_xy is not None
+            m_src == 0
+            and sp_xy is not None
             and not re.search(rb"Track\d{4}|Terrain\d{4}", m.soft_sub)
             and np.min(np.linalg.norm(U[:, :2] - sp_xy, axis=1)) < cfg.service_park_radius
         ):
@@ -1545,11 +1669,11 @@ def build_wp_stage(
         mt = re.search(rb"Track(\d\d)(\d\d)", m.soft_sub)
         ks = []  # per layer: triangle -> piece (-1: none)
         if mt:
-            key = (int(mt.group(1)), int(mt.group(2)))
-            d, idx = assign.tree.query(cen[:, :2])
+            key = mesh_tile(m_src, m)
+            d, idx = assign.query(cen[:, :2], m_src)
             s = source_station[idx]
             lim = cfg.road_clip if b"Road" in m.soft_sub else cfg.terrain_clip
-            for lay in range(n_layers):
+            for lay in my_layers:
                 j = tile_pieces.get((lay, key))
                 if j is None:
                     continue
@@ -1595,7 +1719,7 @@ def build_wp_stage(
         elif b"PCGGrass" in m.soft_sub:
             continue  # grass/rock instances stay behind (not moved)
         else:
-            for lay in range(n_layers):  # props: once per layer that uses their spot
+            for lay in my_layers:  # props: once per layer that uses their spot
                 k, d, s, _ = assign(cen, layer=lay)
                 k[~lat_ok(s, d, cfg.prop_lateral)] = -1
                 for kk in np.unique(k[k >= 0]):
@@ -1814,16 +1938,6 @@ def build_wp_stage(
             layered = data_layer_cells(fs.read(fws.main))
             tmpl = next(p for p in ws.cells if p not in ws.route_cells).rsplit("/", 1)[1].split(".")[0]
 
-            def host_asset(n: str) -> str | None:
-                """The host level's twin of the foreign level's virtual texture
-                or RVT grass material (they read the level's ground colours)."""
-                if fl not in n or not ("/VirtualTextures/" in n or "_RVT_" in n):
-                    return None
-                for cand in (n.replace(fl, lvl), n.replace(fl, lvl).replace("Mound", "")):
-                    if pkg_name_of_path_exists(fs, cand):
-                        return cand
-                return None
-
             copies, swapped = [], set()
             for k, cp in enumerate(c for c in fws.cells if c not in fws.route_cells):
                 fid = cp.rsplit("/", 1)[1].split(".")[0]
@@ -1831,7 +1945,7 @@ def build_wp_stage(
                     continue
                 data = fs.read(cp)
                 fpk = Package(data)  # imports are by package name + object hash, not in the name map
-                swap = {n: h for n in fpk.names + fpk.imported_package_names() if (h := host_asset(n))}
+                swap = {n: h for n in fpk.names + fpk.imported_package_names() if (h := _host_twin(fs, n, fl, lvl))}
                 swapped |= set(swap)
                 new = new_cell_id(f"{fl}/{fid}", k)
                 key = f"{cp}#foreign"
@@ -1851,7 +1965,7 @@ def build_wp_stage(
             # repeated tiles: layer k's clipped tile meshes as copies under
             # /Game/Stagegen/<name>/L<k>/, and the cell copies (new IDs,
             # registered in the main level) pointing at them
-            from .wp_dup import copy_cell_package, duplicate_cells, new_cell_id
+            from .wp_dup import copy_cell_package, copy_foreign_cell_package, duplicate_cells, new_cell_id
 
             new_lp = f"/Game/Levels/{cfg.own_level}"
             ren_of = {}
@@ -1887,20 +2001,44 @@ def build_wp_stage(
                 )
                 src_of[key] = p
             copies = []
+            # another level's cells (mixing): registered with a clone of one
+            # of the host's cell records (all cells stay loaded, so where a
+            # record sits in the streaming grid does not matter)
+            tmpl = next(p for p in ws.cells if p not in ws.route_cells).rsplit("/", 1)[1].split(".")[0]
+            n_foreign, swapped = 0, set()
             for (cp, lay), data in sorted(dup_pkgs.items()):
                 src_id = cp.rsplit("/", 1)[1].split(".")[0]
                 new_id = new_cell_id(src_id, 100 + lay)
-                copies.append((src_id, new_id))
-                np_ = out_pkgs[cp][0].replace(src_id, new_id)
                 key = f"{cp}#dup#{new_id}"
-                out_pkgs[key] = (np_, copy_cell_package(rename_package(data, ren_of[lay]), new_lp, src_id, new_id))
+                k_src = lsrc(lay)
+                if k_src:
+                    fl = srcs[k_src].stage.name
+                    d_ = rename_package(data, ren_of[lay])
+                    fpk = Package(d_)  # imports are by package name + object hash, not in the name map
+                    swap = {n: h for n in fpk.names + fpk.imported_package_names() if (h := _host_twin(fs, n, fl, lvl))}
+                    swapped |= set(swap)
+                    out_pkgs[key] = (
+                        f"acr/Content/Levels/{cfg.own_level}/_Generated_/{new_id}.umap",
+                        copy_foreign_cell_package(d_, fl, src_id, cfg.own_level, new_id, swap),
+                    )
+                    copies.append((tmpl, new_id))
+                    n_foreign += 1
+                else:
+                    np_ = out_pkgs[cp][0].replace(src_id, new_id)
+                    out_pkgs[key] = (np_, copy_cell_package(rename_package(data, ren_of[lay]), new_lp, src_id, new_id))
+                    copies.append((src_id, new_id))
                 src_of[key] = cp
             mp, md = out_pkgs[ws.main]
             out_pkgs[ws.main] = (mp, duplicate_cells(md, new_lp, copies))
             rep.checks.append(
-                f"repeated tiles: {len(copies)} cell copies registered, "
+                f"repeated tiles: {len(copies) - n_foreign} cell copies registered, "
                 f"{len(layer_assets)} tile meshes copied for layers 1..{n_layers - 1}"
             )
+            if n_foreign:
+                rep.checks.append(
+                    f"mixed: {n_foreign} cells of the other level(s) taken over; their "
+                    f"{', '.join(sorted(s.rsplit('/', 1)[1] for s in swapped))} swapped for the host's"
+                )
         # menu entries: not in this container; installing writes one shared
         # table container for all installed stages from this metadata.
         # Dry run here so a stage that cannot get rows fails at build time.
