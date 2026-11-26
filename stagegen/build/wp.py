@@ -96,6 +96,9 @@ class WPConfig:
     debug_dup_grid: bool = True  # test builds: register the duplicates in the streaming grid
     debug_dup_same_pkg: bool = False  # test builds: duplicates stream the source cell package (no copy)
     debug_dup_new_guid: bool = True  # test builds: duplicates get their own cell GUID
+    # test builds (own level): also stream every cell (except its route cells)
+    # of this other level, unmoved (mixing stages: can one level host another's cells?)
+    debug_foreign_level: str | None = None
     giant_mesh_m: float = 400.0  # m: meshes wider than this are scenery, never moved as props
     # m: background (satellite map) mesh hidden this close to the new route. Hidden
     # entirely by default: it stays at the original heights, so beyond any radius its
@@ -460,6 +463,11 @@ def build_wp_stage(
     source_station = src.station
     L_src = float(source_station[-1])
     lvl = src.name
+    fws = None
+    if cfg.debug_foreign_level:
+        from ..extract.real import load_wp_source
+
+        fws = load_wp_source(fs, cfg.debug_foreign_level)
 
     # ---- placement of the new stage
     xs = [grid.x0 + grid.cell * k[1] for k in grid.tiles]
@@ -929,8 +937,9 @@ def build_wp_stage(
             owner = ex[c.owner].name if c.owner < len(ex) else ""
             p_m = c.loc / 100
             if c.rule.L == 26:  # runtime virtual texture volume
-                lo = np.r_[new_cl[:, :2].min(0) - 300, new_cl[:, 2].min() - 150]
-                hi = np.r_[new_cl[:, :2].max(0) + 300, new_cl[:, 2].max() + 300]
+                cover = new_cl if fws is None else np.vstack([new_cl, fws.stage.points])  # test: unmoved foreign cells
+                lo = np.r_[cover[:, :2].min(0) - 300, cover[:, 2].min() - 150]
+                hi = np.r_[cover[:, :2].max(0) + 300, cover[:, 2].max() + 300]
                 pl = patched_payload(pk, c, lo * 100, c.rot if c.rot is not None else np.zeros(3), (hi - lo) * 100)
                 pl, dropped = _drop_streaming_mips(pl, pk.names)
                 payl[c.export] = pl
@@ -1791,6 +1800,53 @@ def build_wp_stage(
                 out_pkgs[key] = (np_.replace(src, new), copy_cell_package(cd, new_lp, src, new))
                 src_of[key] = cp
             rep.checks.append(f"debug: duplicated cells {copies}")
+        if cfg.debug_foreign_level:
+            # the other level's cells, renamed into this level; their records in
+            # the main level are clones of one of this level's cells (the
+            # loading range covers the whole map, so where they sit in the
+            # streaming grid does not matter)
+            from .wp_dup import copy_foreign_cell_package, data_layer_cells, duplicate_cells, new_cell_id
+
+            fl = cfg.debug_foreign_level
+            # cells of a data layer hold one variant's gameplay actors (start,
+            # finish, triggers, respawn planes) or rally props: left out (the
+            # clone of a host cell record would make every variant active)
+            layered = data_layer_cells(fs.read(fws.main))
+            tmpl = next(p for p in ws.cells if p not in ws.route_cells).rsplit("/", 1)[1].split(".")[0]
+
+            def host_asset(n: str) -> str | None:
+                """The host level's twin of the foreign level's virtual texture
+                or RVT grass material (they read the level's ground colours)."""
+                if fl not in n or not ("/VirtualTextures/" in n or "_RVT_" in n):
+                    return None
+                for cand in (n.replace(fl, lvl), n.replace(fl, lvl).replace("Mound", "")):
+                    if pkg_name_of_path_exists(fs, cand):
+                        return cand
+                return None
+
+            copies, swapped = [], set()
+            for k, cp in enumerate(c for c in fws.cells if c not in fws.route_cells):
+                fid = cp.rsplit("/", 1)[1].split(".")[0]
+                if fid in layered:
+                    continue
+                data = fs.read(cp)
+                fpk = Package(data)  # imports are by package name + object hash, not in the name map
+                swap = {n: h for n in fpk.names + fpk.imported_package_names() if (h := host_asset(n))}
+                swapped |= set(swap)
+                new = new_cell_id(f"{fl}/{fid}", k)
+                key = f"{cp}#foreign"
+                out_pkgs[key] = (
+                    f"acr/Content/Levels/{cfg.own_level}/_Generated_/{new}.umap",
+                    copy_foreign_cell_package(data, fl, fid, cfg.own_level, new, swap),
+                )
+                src_of[key] = cp
+                copies.append((tmpl, new))
+            mp, md = out_pkgs[ws.main]
+            out_pkgs[ws.main] = (mp, duplicate_cells(md, f"/Game/Levels/{cfg.own_level}", copies))
+            rep.checks.append(
+                f"debug: {len(copies)} cells of {fl} streamed unmoved, {len(layered)} data-layer cells left out "
+                f"(template cell {tmpl}); swapped for the host's: {', '.join(sorted(s.rsplit('/', 1)[1] for s in swapped))}"
+            )
         if dup_pkgs:
             # repeated tiles: layer k's clipped tile meshes as copies under
             # /Game/Stagegen/<name>/L<k>/, and the cell copies (new IDs,

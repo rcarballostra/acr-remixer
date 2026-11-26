@@ -129,6 +129,56 @@ def duplicate_cells(
     return rewrite_package(pk, payloads)
 
 
+def data_layer_cells(main: bytes) -> set[str]:
+    """IDs of the cells that belong to a data layer (a stage variant's gameplay
+    actors or rally props: DataLayer_<GUID> names in the cell's record)."""
+    pk = Package(main)
+    layer_names = {i for i, n in enumerate(pk.names) if n.startswith("DataLayer_")}
+    out = set()
+    for e in pk.exports:
+        if not re.fullmatch(r"[0-9A-Z]{25}", e.name):
+            continue
+        b = pk.export_bytes(e)
+        if any(
+            struct.unpack_from("<i", b, q)[0] in layer_names and struct.unpack_from("<i", b, q + 4)[0] == 0
+            for q in range(0, len(b) - 7)
+        ):
+            out.add(e.name)
+    return out
+
+
+def copy_foreign_cell_package(
+    data: bytes, old_level: str, src: str, new_level: str, new: str, swap: dict | None = None
+) -> bytes:
+    """A cell package of another level as a cell of the new level: its package
+    path, its bare ID and the world it belongs to (level path and level name)
+    renamed. Cells reference nothing else of their level (checked on Wales:
+    no imports from the level, only these names). swap: {package: package}
+    of imported assets to replace (e.g. the level's virtual texture by the
+    new level's), same object name as the package's last part."""
+    swap = swap or {}
+    objects = {o.rsplit("/", 1)[1]: n.rsplit("/", 1)[1] for o, n in swap.items()}
+    old_lp, new_lp = f"/Game/Levels/{old_level}", f"/Game/Levels/{new_level}"
+    old_pkg, new_pkg = f"{old_lp}/_Generated_/{src}", f"{new_lp}/_Generated_/{new}"
+    pkg_re = re.compile(rf"^{re.escape(old_pkg)}(?=$|[/.:])")
+    lp_re = re.compile(rf"^{re.escape(old_lp)}(?=$|[/.:])")
+
+    def ren(n: str) -> str:
+        if n in swap:
+            return swap[n]
+        if n in objects:
+            return objects[n]
+        if pkg_re.match(n):
+            return pkg_re.sub(new_pkg, n)
+        if lp_re.match(n):
+            return lp_re.sub(new_lp, n)
+        if n == src:
+            return new
+        return new_level if n == old_level else n
+
+    return rename_package(data, ren, objects)
+
+
 def copy_cell_package(data: bytes, level_path: str, src: str, new: str) -> bytes:
     """The cell package under its new name (paths and the bare ID)."""
     old_pkg = f"{level_path}/_Generated_/{src}"

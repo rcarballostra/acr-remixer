@@ -44,7 +44,12 @@ def _export_rel(pk: Package, names: list[str], i: int) -> str:
     return "/".join(reversed(parts))
 
 
-def rename_package(d: bytes, rename: Callable[[str], str]) -> bytes:
+def rename_package(d: bytes, rename: Callable[[str], str], imported_objects: dict | None = None) -> bytes:
+    """imported_objects: {old path in package: new path in package} of objects
+    this package imports from packages that rename() points elsewhere (e.g.
+    "MI_A" -> "MI_B" when /Game/X/MI_A becomes /Game/X/MI_B): their imported
+    public export hashes are recomputed so the imports resolve in the new
+    package."""
     pk = Package(d)
     summ = list(struct.unpack_from(SUMMARY, d, 0))
     header_size = summ[1]
@@ -81,6 +86,13 @@ def rename_package(d: bytes, rename: Callable[[str], str]) -> bytes:
         new_rel = _export_rel(pk, new_names, i)
         if new_rel != old_rel:
             struct.pack_into("<Q", mid, em_rel + 72 * i + 56, export_hash(new_rel))
+    if imported_objects:
+        swap = {export_hash(o): export_hash(n) for o, n in imported_objects.items()}
+        ih_rel = pk.imported_hashes_off - nb_end
+        for k in range((pk.import_map_off - pk.imported_hashes_off) // 8):
+            (h,) = struct.unpack_from("<Q", mid, ih_rel + 8 * k)
+            if h in swap:
+                struct.pack_into("<Q", mid, ih_rel + 8 * k, swap[h])
     return struct.pack(SUMMARY, *summ) + new_nb + bytes(mid) + new_ipn + tail + d[header_size:]
 
 
