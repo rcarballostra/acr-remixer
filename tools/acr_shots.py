@@ -71,9 +71,19 @@ def main():
     ap.add_argument("--out", default=os.path.join(os.environ.get("TEMP", "."), "acrshots", "sheet"))
     ap.add_argument("--timeout", type=float, default=1800)
     ap.add_argument("--prepare", action="store_true", help="only install the mod and write the points")
+    ap.add_argument(
+        "--points",
+        default=None,
+        metavar="FILE",
+        help="extra points ('label x y z yaw' in m / degrees; the camera sits 15 m behind, 6 m up), after the route's",
+    )
     a = ap.parse_args()
     mod = install_mod()
     pts = points_for(a.build, a.every)
+    if a.points:
+        for line in open(a.points):
+            lab, x, y, z, yaw = line.split()
+            pts.append((lab, float(x) * 100, float(y) * 100, float(z) * 100, float(yaw)))
     with open(os.path.join(mod, "points.txt"), "w") as f:
         for p in pts:
             f.write("%s %.1f %.1f %.1f %.1f\n" % p)
@@ -105,7 +115,7 @@ def main():
         for part in new.split("[StageTest] ")[1:]:
             if part.startswith("at "):
                 lab = part[3:].split(" ")[0]
-                time.sleep(1.0)
+                time.sleep(0.4)
                 path = os.path.join(a.out, f"{len(got):02d}_{lab}.jpg")
                 shot(path, 480)
                 got.append((lab, path))

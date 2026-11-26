@@ -112,11 +112,11 @@ local function step()
         end
         place(points[i])
         state, t = "hold", 0
-    elseif state == "hold" and t >= 5 then              -- 2.5 s to stream, then shoot
+    elseif state == "hold" and t >= 3 then              -- 1.5 s to stream (all cells are loaded), then shoot
         print(string.format("[StageTest] at %s want=(%.0f, %.0f) cam=%s\n", points[i][1],
             points[i][2] / 100, points[i][3] / 100, cam_text()))
         state, t = "shot", 0
-    elseif state == "shot" and t >= 2 then              -- host grabs within 1 s
+    elseif state == "shot" and t >= 2 then              -- host grabs within 0.5 s
         state = "move"
     end
 end

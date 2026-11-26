@@ -61,6 +61,7 @@ def main():
         metavar="R,T",
         help="pick rally #R (Alsace=1 ... Wales=6 with one mod rally first) and stage tile #T first",
     )
+    ap.add_argument("--points", default=None, metavar="FILE", help="extra tour points (see acr_shots.py --points)")
     a = ap.parse_args()
     if a.in_car:
         a.from_fp = True  # no restart or menus; after_fp skips "Start Session"
@@ -239,8 +240,10 @@ def after_fp(a, py, press, pad, fp):
             [py, os.path.join(HERE, "acr_autopilot.py"), "--utoc", utoc, "--build", a.build, "--out", out], check=True
         )
         return
+    extra = ["--points", a.points] if a.points else []
     subprocess.run(
-        [py, os.path.join(HERE, "acr_shots.py"), "--build", a.build, "--every", str(a.every), "--timeout", "400"],
+        [py, os.path.join(HERE, "acr_shots.py"), "--build", a.build, "--every", str(a.every), "--timeout", "600"]
+        + extra,
         check=True,
     )
 
