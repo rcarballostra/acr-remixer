@@ -542,12 +542,31 @@ def build_wp_stage(
     tree_new = [cKDTree(p) for p in piece_new]
     piece_box = [(p.min(0), p.max(0)) for p in piece_new]  # XY bounding box of each piece's road
 
-    def owns(j, src_pts_m, margin: float = 2.0):
+    piece_of_all = np.repeat(np.arange(len(pieces)), [len(p) for p in piece_new])  # tree_new_all index -> piece
+    tile_code = [np.array([int(iy) * 100_000 + int(ix) for iy, ix in pc.tiles], np.int64) for pc in pieces]
+
+    def owns(j, src_pts_m, margin: float = 2.0, terrain: bool = False):
+        """Is piece j's road (about) the nearest road to these source points
+        once they are moved? terrain=True (tile triangles): also when the
+        nearer piece has no tile there. At a join the two pieces' tiles meet
+        along grid lines, which cross the road at an angle, so the nearest-
+        road boundary leaves a wedge of one piece's tile on the other's side
+        that the other cannot fill: dropping it left holes at the joins."""
         q = np.atleast_2d(src_pts_m)
         q = to_new(j, q if q.shape[1] == 3 else np.c_[q[:, :2], np.zeros(len(q))])[:, :2]
         d_own, _ = tree_new[j].query(q)
-        d_all, _ = tree_new_all.query(q)
-        return d_own <= d_all + margin
+        d_all, i_all = tree_new_all.query(q)
+        ok = d_own <= d_all + margin
+        if terrain and not ok.all():
+            k_near = piece_of_all[i_all]
+            for k in np.unique(k_near[~ok]):
+                m_ = ~ok & (k_near == k)
+                pk_ = pieces[k]
+                # in k's source frame (rigid part; the join smoothing moves a few metres at most)
+                src_xy = (q[m_] - pk_.t[:2]) @ pk_.R[:2, :2]
+                g = grid.of(src_xy)
+                ok[np.flatnonzero(m_)] = ~np.isin(g[:, 0] * 100_000 + g[:, 1], tile_code[k])
+        return ok
 
     def rigid_raw(j, p_m, rot):
         """Piece j's rigid transform only (tile and backdrop actors: their meshes
@@ -1211,7 +1230,12 @@ def build_wp_stage(
             w = (cen_cm + pivot_cm) / 100
             d, idx = assign.tree.query(w[:, :2])
             s = source_station[idx]
-            return (s >= pc.sa - cfg.range_ext) & (s <= pc.sb + cfg.range_ext) & lat_ok(s, d, lim) & owns(j, w)
+            return (
+                (s >= pc.sa - cfg.range_ext)
+                & (s <= pc.sb + cfg.range_ext)
+                & lat_ok(s, d, lim)
+                & owns(j, w, terrain=True)
+            )
 
         return keep
 
@@ -1521,7 +1545,12 @@ def build_wp_stage(
                 if j is None:
                     continue
                 pc = pieces[j]
-                keep = (s >= pc.sa - cfg.range_ext) & (s <= pc.sb + cfg.range_ext) & lat_ok(s, d, lim) & owns(j, cen)
+                keep = (
+                    (s >= pc.sa - cfg.range_ext)
+                    & (s <= pc.sb + cfg.range_ext)
+                    & lat_ok(s, d, lim)
+                    & owns(j, cen, terrain=True)
+                )
                 ks.append(np.where(keep, j, -1))
         elif re.search(rb"Terrain\d{4}", m.soft_sub):
             if filler_h is not None:
