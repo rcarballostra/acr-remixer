@@ -205,6 +205,7 @@ python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth
 python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth --concat --out out                  # both whole, one after the other
 python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth --sequence "0-5 5-10 HafrenNorth:6-10 HafrenNorth:10-16" --out out
 python tools/acr_loadtest.py out/<stage> -n 3                           # does it load? (UE4SS + LoadTrace, ~30 s per run)
+python -m stagegen.cli check out/WalesS4HafrenSouth_seed1_4500m         # drive check (also at the end of a build)
 python -m stagegen.cli installed                                        # installed stages
 python -m stagegen.cli uninstall [--stage SG1L4500HafrenSouth]          # one or all
 python -m stagegen.cli build ... --override                             # old mode: replace the original stage
