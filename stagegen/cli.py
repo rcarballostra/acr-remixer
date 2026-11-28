@@ -402,7 +402,7 @@ def _build_wp(a, paks: str) -> int:
         if k not in fields:
             raise SystemExit(f"--cfg: unknown option {k!r}; known: {', '.join(sorted(fields))}")
         try:
-            val = ast.literal_eval(v)
+            val = ast.literal_eval({"true": "True", "false": "False"}.get(v.lower(), v))
         except (ValueError, SyntaxError):
             val = v
         setattr(cfg, k, val)
