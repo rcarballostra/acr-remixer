@@ -28,17 +28,40 @@ def mesh_world_bounds(b: bytes):
     return P.min(0), P.max(0)
 
 
+def _real(v: float) -> bool:
+    """A coordinate as the engine stores it: 0, float noise like 1e-6, or a
+    real value (other data read as a double is often a denormal or ~1e-200)."""
+    return v == 0.0 or 1e-30 < abs(v) < 1e9
+
+
+def _extent_ok(b: bytes, k: int, ext) -> bool:
+    """Extent (3 doubles) at k close to ext, followed by the sphere radius (the
+    farthest vertex: between the largest half extent and the box diagonal)."""
+    e = struct.unpack_from("<4d", b, k)
+    if not all(_real(x) and abs(x - y) < 200 for x, y in zip(e[:3], ext)):
+        return False
+    return max(e[:3]) - 1 <= e[3] <= np.linalg.norm(e[:3]) + 1
+
+
 def _bounds_offsets(b: bytes, lo, hi, limit: int) -> list[int]:
     """Offsets of FBoxSphereBounds (origin d3, extent d3, radius d) matching lo/hi."""
-    c = (lo + hi) / 2
+    c, ext = (lo + hi) / 2, (hi - lo) / 2
     out = []
     for k in range(0, limit - 56):
-        ox, oy = struct.unpack_from("<2d", b, k)
-        if abs(ox - c[0]) < 50 and abs(oy - c[1]) < 50:
-            ex, ey = struct.unpack_from("<2d", b, k + 24)
-            if abs(ex - (hi[0] - lo[0]) / 2) < 200 and abs(ey - (hi[1] - lo[1]) / 2) < 200:
-                out.append(k)
+        o = struct.unpack_from("<3d", b, k)
+        if all(_real(x) and abs(x - y) < 50 for x, y in zip(o, c)) and _extent_ok(b, k + 24, ext):
+            out.append(k)
     return out
+
+
+def _extent_only_offsets(b: bytes, lo, hi, limit: int, full: list[int]) -> list[int]:
+    """Bounds whose origin is not stored: unversioned property data leaves out
+    zero members, so a mesh centred on its pivot keeps only extent and radius
+    there. Writing a whole FBoxSphereBounds at such a place overwrote the
+    property data before it (an FName: ACR crashed while loading)."""
+    ext = (hi - lo) / 2
+    taken = {k for f in full for k in range(f - 31, f + 56)}  # overlapping a whole struct
+    return [k for k in range(0, limit - 32) if k not in taken and _extent_ok(b, k, ext)]
 
 
 def transform_mesh(b: bytes, R: np.ndarray, t_cm: np.ndarray, keep_fn=None) -> tuple[bytes, dict]:

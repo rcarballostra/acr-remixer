@@ -118,7 +118,7 @@ def warp_payload(b: bytes, fn) -> tuple[bytes, float]:
     """Move vertices in every LOD: fn(positions_cm (N,3) mesh-local) -> new
     positions (N,3). The mesh bounds (FBoxSphereBounds copies) grow to contain
     the moved vertices. Returns the payload and the largest move (cm)."""
-    from .hlod import _bounds_offsets
+    from .hlod import _bounds_offsets, _extent_only_offsets
 
     out = bytearray(b)
     mx = 0.0
@@ -136,11 +136,16 @@ def warp_payload(b: bytes, fn) -> tuple[bytes, float]:
             lo0, hi0, lo1, hi1 = P.min(0), P.max(0), Q.min(0), Q.max(0)
     if lo0 is not None and lods:
         nlo, nhi = np.minimum(lo0, lo1), np.maximum(hi0, hi1)
-        for k in _bounds_offsets(b, lo0, hi0, lods[0].pos_off):
+        full = _bounds_offsets(b, lo0, hi0, lods[0].pos_off)
+        for k in full:
             ctr, ext = (nlo + nhi) / 2, (nhi - nlo) / 2
             struct.pack_into("<3d", out, k, *ctr)
             struct.pack_into("<3d", out, k + 24, *ext)
             struct.pack_into("<d", out, k + 48, float(np.linalg.norm(ext)))
+        for k in _extent_only_offsets(b, lo0, hi0, lods[0].pos_off, full):
+            ext = np.maximum(np.abs(nlo), np.abs(nhi))  # the origin stays 0: a box centred on it
+            struct.pack_into("<3d", out, k, *ext)
+            struct.pack_into("<d", out, k + 24, float(np.linalg.norm(ext)))
     return bytes(out), mx
 
 
