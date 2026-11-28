@@ -87,6 +87,7 @@ class WPConfig:
     hlod_hide: bool = True  # empty all HLOD proxy meshes (cells are always loaded)
     filler: bool = True  # backdrop terrain becomes ground under the whole new stage
     filler_below: float = 1.5  # m: filler sits this far below the stage terrain
+    filler_extra: int = 24  # at most this many extra filler tiles (cloned backdrop actors, own level only)
     own_level: str | None = None  # write the level under this name (/Game/Levels/<name>), not over the original
     display_name: str | None = None  # menu name of an own-level stage
     build_params: dict | None = None  # how it was built (stored with it: regenerate / load settings)
@@ -1028,6 +1029,8 @@ def build_wp_stage(
         ]
         tile_occ[own] = _occupancy(tile_src[own][:, :2], np.vstack(tris_) if tris_ else np.empty((0, 3), int))
     filler_plan: dict = {}  # name -> None (rigid with bd_piece) | shift (2,) | "hide"
+    filler_clones: list = []  # [(backdrop tile name, shift (2,))]: extra tiles as cloned actors
+    filler_clone_pkgs: list = []  # [(out key, new path, package data, source path)]: their meshes
     if cfg.filler and tile_src:
         rigid_keep = set()
         if bd_piece is not None and uncovered.any():
@@ -1072,6 +1075,26 @@ def build_wp_stage(
             _, n, sh = best
             placed[n] = sh
             todo &= ~_occ_hit(tile_occ[n], Q - sh)
+        # more ground than the level has backdrop tiles (long or spread-out
+        # stages, other levels' stretches): clones of backdrop actors in the
+        # main level, each with its own reshaped copy of a backdrop mesh
+        if cfg.own_level:
+            full_t = sorted(n for n in tile_src if n in full)
+            while todo.any() and len(filler_clones) < cfg.filler_extra:
+                cand = Q[todo][:: max(1, int(todo.sum()) // 120)]
+                best = (0, None, None)
+                for n in full_t:
+                    ctr_n = (tile_src[n][:, :2].min(0) + tile_src[n][:, :2].max(0)) / 2
+                    for cxy in cand:
+                        sh = cxy - ctr_n
+                        k_ = int((todo & _occ_hit(tile_occ[n], Q - sh)).sum())
+                        if k_ > best[0]:
+                            best = (k_, n, sh)
+                if best[1] is None or best[0] < 3:
+                    break
+                _, n, sh = best
+                filler_clones.append((n, sh))
+                todo &= ~_occ_hit(tile_occ[n], Q - sh)
         cells = list(placed.values())
         free_t = list(placed) + [n for n in free_t if n not in placed]
         for n in tile_src:
@@ -1087,6 +1110,7 @@ def build_wp_stage(
             f"filler ground: {len(tile_src)} backdrop tiles of ~{size:.0f} m: {len(rigid_keep)} stay with "
             f"piece {bd_piece}, {min(len(free_t), len(cells))} laid out under the route, "
             f"{max(0, len(free_t) - len(cells))} spare (hidden); {len(cells)} cells needed"
+            + (f"; {len(filler_clones)} more as clones" if filler_clones else "")
         )
     elif cfg.filler:
         cfg.filler = False
@@ -1683,9 +1707,68 @@ def build_wp_stage(
                 tri_ = tri_[(tri_[:, 0] != tri_[:, 1]) | (tri_[:, 1] != tri_[:, 2])]  # skip hidden ones
                 if len(tri_):
                     filler_tris.append(Wn[tri_][:, :, :2])
+        # extra tiles: a reshaped copy of the backdrop mesh each (own package),
+        # shown by a clone of its actor in the main level
+        if filler_clones:
+            from .zen_clone import add_imports, clone_static_mesh_actors
+
+            main0 = pkgs[ws.main]
+            lvl_i = next(i for i, e in enumerate(main0.exports) if e.name == "PersistentLevel")
+            by_tile = collections.defaultdict(list)
+            for k_c, (name, sh) in enumerate(filler_clones, 1):
+                p = next((x for x in fs.index if x.endswith(f"/{name}.uasset") and "/MeshesTerrain/" in x), None)
+                if p is None or name not in bd_pivot:
+                    continue
+                pivot = bd_pivot[name]
+                mpk = Package(fs.read(p))
+                mi = mesh_export_index(mpk)
+
+                def to_h_c(P, pv=pivot, plan=sh):  # as a laid-out tile: world = P + pivot + shift
+                    return filler_h(((P + pv) / 100)[:, :2] + plan) * 100 - pv[2] - P[:, 2]
+
+                nb, _ = displace_payload(mpk.export_bytes(mpk.exports[mi]), to_h_c)
+                old_pkg = "/Game/" + p[len("acr/Content/") :].rsplit(".", 1)[0]
+                new_pkg = f"/Game/Stagegen/{cfg.own_level}/F{k_c}/" + old_pkg[len("/Game/") :]
+                data = rename_package(
+                    rewrite_package(mpk, {mi: nb}), lambda s, o=old_pkg, n=new_pkg: n if s == o else s
+                )
+                filler_clone_pkgs.append(
+                    (f"{p}#F{k_c}", p.replace("/Content/", f"/Content/Stagegen/{cfg.own_level}/F{k_c}/", 1), data, p)
+                )
+                by_tile[name].append((new_pkg, pivot + np.r_[sh * 100, 0.0]))
+                lod0 = find_lods(nb)[0]  # coverage check: final vertices
+                Wn = (np.frombuffer(nb, "<f4", 3 * lod0.n, lod0.pos_off).reshape(-1, 3) + pivot) / 100
+                Wn[:, :2] += sh
+                filler_vis.append(Wn)
+                for off_, cnt_, w_ in lod0.index_bufs:
+                    tri_ = np.frombuffer(nb, "<u4" if w_ == 4 else "<u2", cnt_ // w_, off_).reshape(-1, 3)
+                    tri_ = tri_[(tri_[:, 0] != tri_[:, 1]) | (tri_[:, 1] != tri_[:, 2])]
+                    if len(tri_):
+                        filler_tris.append(Wn[tri_][:, :, :2])
+            md = new_pkgs.get(ws.main) or fs.read(ws.main)
+            for name, items in by_tile.items():
+                act_i = next(i for i, e in enumerate(main0.exports) if e.name == name)
+                comp_i = next(
+                    i
+                    for i, e in enumerate(main0.exports)
+                    if e.outer == act_i and e.name.startswith("StaticMeshComponent")
+                )
+                md, imps = add_imports(md, [(pkg, name) for pkg, _ in items])
+                md = clone_static_mesh_actors(
+                    md,
+                    lvl_i,
+                    act_i,
+                    comp_i,
+                    [(imp, loc) for imp, (_, loc) in zip(imps, items)],
+                    bd_pivot[name],
+                    main0.export_bytes(main0.exports[act_i]),
+                    main0.export_bytes(main0.exports[comp_i]),
+                )
+            new_pkgs[ws.main] = md
         rep.checks.append(
             f"filler ground: {len(bd_pivot)} tiles reshaped to the stage height field "
             f"({cfg.filler_below:.1f} m below the stage terrain)"
+            + (f", {len(filler_clone_pkgs)} more as cloned actors" if filler_clone_pkgs else "")
         )
     if filler_vis:
         Fv = np.vstack(filler_vis)
@@ -1821,7 +1904,27 @@ def build_wp_stage(
         elif re.search(rb"Terrain\d{4}", m.soft_sub):
             if filler_h is not None:
                 mt_ = re.search(rb"Terrain(\d{4})", m.soft_sub)
-                plan = filler_plan.get(f"SM_{lvl}Terrain{mt_.group(1).decode()}")
+                bd_name = f"SM_{lvl}Terrain{mt_.group(1).decode()}"
+                for c_name, c_sh in filler_clones:  # extra filler tiles (cloned actors): same ground
+                    if c_name != bd_name:
+                        continue
+                    Vc = U.astype(np.float64).copy()
+                    Vc[:, :2] += c_sh
+                    Vc[:, 2] = filler_h(Vc[:, :2])
+                    out_meshes.append(
+                        W.MeshOut(
+                            Vc[:, [0, 2, 1]],
+                            m.indices.astype(np.uint32),
+                            m.material_ref,
+                            m.soft_pkg,
+                            m.soft_asset,
+                            m.soft_sub,
+                            m.extra,
+                            m.group,
+                        )
+                    )
+                    rep.baked_tris += len(tri)
+                plan = filler_plan.get(bd_name)
                 if isinstance(plan, str):
                     continue  # spare tile: no collision
                 V = U.astype(np.float64).copy()
@@ -2040,6 +2143,9 @@ def build_wp_stage(
             f"/Game/Stagegen/{cfg.own_level}/"
         )
         src_of = {}  # out_pkgs key -> source file (for chunk ids)
+        for key, new_path, data, src_p in filler_clone_pkgs:  # extra filler tiles' meshes
+            out_pkgs[key] = (new_path, rename_package(data, ren))
+            src_of[key] = src_p
         if cfg.debug_dup_cells:
             from .wp_dup import copy_cell_package, duplicate_cells, new_cell_id
 
