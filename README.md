@@ -99,6 +99,11 @@ lists the installed stages, each with its own *Uninstall* button.
   join is bent smoothly (up to 45°) and the pacenotes there are made to match;
   sharper joins stay sharp, and the window warns about them.
 
+- **Experimental: both stages of a rally in one** (command line only for
+  now, see *For developers*): the search mixes pieces of the two stages, or
+  `--concat` drives one whole stage after the other (Hafren South + Hafren
+  North: 16.5 km).
+
 ![A practice sequence: piece 7-11 three times in a row, then once backwards](docs/gui-sequence.png)
 
 ## The options
@@ -171,8 +176,9 @@ with shots 30 m before and after every join:
 - **The same piece several times close together** (e.g. a practice sequence):
   where the copies lie side by side at different heights, the edge of the
   higher terrain can show as a steep wall in the distance.
-- **Very long stages** may have short stretches without background ground far
-  below the road (the build log names them under *filler coverage*).
+- **Mixed stages** (two stages of one rally): no share codes yet; the other
+  stage's tapes, spectators and marshals are left out, and far from the road
+  on its stretches the ground uses the host stage's background texture.
 
 ---
 
@@ -195,6 +201,10 @@ python -m stagegen.cli build --level WalesS4HafrenSouth --length 8000 --max-uses
 python -m stagegen.cli segments --level WalesS4HafrenSouth              # manual candidates for --sequence
 python -m stagegen.cli segments --level WalesS4HafrenSouth --json       # full stock map, cut sections and elevations
 python -m stagegen.cli build --level WalesS4HafrenSouth --sequence "0-1 7-11 7-11r 7-11 18-19" --out out
+python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth --length 9000 --seed 1 --out out   # experimental: pieces of both stages of a rally
+python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth --concat --out out                  # both whole, one after the other
+python -m stagegen.cli build --level WalesS4HafrenSouth --mix WalesS3HafrenNorth --sequence "0-5 5-10 HafrenNorth:6-10 HafrenNorth:10-16" --out out
+python tools/acr_loadtest.py out/<stage> -n 3                           # does it load? (UE4SS + LoadTrace, ~30 s per run)
 python -m stagegen.cli installed                                        # installed stages
 python -m stagegen.cli uninstall [--stage SG1L4500HafrenSouth]          # one or all
 python -m stagegen.cli build ... --override                             # old mode: replace the original stage

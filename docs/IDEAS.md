@@ -10,6 +10,12 @@ one up, or open an issue to discuss it first.
 
 ## Mix different stages (pieces from several levels)
 
+**Status (0.4.0):** the two stages of **one rally** mix (experimental,
+command line: `--mix`, `--concat`, `Name:a-b` pieces in `--sequence`; see
+`stagegen/mix.py`). Open: the window, share codes, the other stage's rally
+props and its own background terrain, and stages of **different rallies**
+(below). The text below is the original analysis.
+
 Today every stage is built from **one** source level: its pieces are cut,
 moved, repeated and joined, and a new level is written from that level's
 cells, terrain tiles, collision and tables. Mixing pieces of two stages, or
