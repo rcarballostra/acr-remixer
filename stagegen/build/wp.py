@@ -75,6 +75,7 @@ class WPConfig:
     # still decides; a narrow corridor looks like floating ribbons from afar)
     road_clip: float = 30.0
     range_ext: float = 80.0  # m: along-route slack at piece ends (tiles end at the grid line anyway)
+    neighbour_tiles: float = 60.0  # m: a piece also takes free tiles this close to its road (0: off)
     end_radius: float = 400.0  # m: around the route ends (start/finish areas) keep everything this far
     margin: float = 1500.0  # m: gap between the original map and the new stage
     ctrl_spacing: float = 8.0
@@ -145,6 +146,7 @@ class PieceX:
     layer: int = 0  # 0: the original cells; k: the k-th copy of its cells (repeated tiles)
     shears: list = field(default_factory=list)  # join smoothing (stagegen/joins.py), world frame
     src: int = 0  # source level (mixing; 0 = the host)
+    extra: frozenset = frozenset()  # neighbour tiles (in tiles too): terrain beside the road only
 
 
 class _Assign:
@@ -373,6 +375,79 @@ def _occ_hit(raster, pts: np.ndarray) -> np.ndarray:
     return out
 
 
+def _rigid_groups(pieces, rep) -> list[list[int]]:
+    """Pieces of one level placed with the same transform (e.g. a level
+    chained whole, or consecutive pieces left where they were) are one rigid
+    block: they get one layer, so a tile two of them pass is one copy that
+    serves both. Kept apart (a copy per piece, each clipped to its own stretch
+    of road), the strip beside one piece's road in a tile the other piece owned
+    was dropped by both copies: holes next to the road. -> members per piece."""
+    groups: dict = {}
+    for j, pc in enumerate(pieces):
+        key = (pc.src, round(float(pc.yaw), 6), tuple(np.round(pc.t, 3)))
+        groups.setdefault(key, []).append(j)
+    grp: list = [None] * len(pieces)
+    merged = 0
+    for members in groups.values():
+        lay = min(pieces[k].layer for k in members)
+        merged += sum(pieces[k].layer != lay for k in members)
+        for k in members:
+            pieces[k].layer = lay
+            grp[k] = members
+    big = [m for m in groups.values() if len(m) > 1]
+    if big:
+        rep.checks.append(
+            f"rigid groups: {len(big)} (pieces {', '.join('-'.join(map(str, (m[0], m[-1]))) for m in big)}); "
+            f"{merged} pieces moved into their group's layer"
+        )
+    return grp
+
+
+def _add_neighbour_tiles(pieces, points, station, pt_rng, grids, mix, cfg, rep) -> None:
+    """Pieces take only the tiles their road crosses; where the road runs along
+    a tile edge, the terrain beyond it (a few metres from the road) is missing
+    and only the coarse filler shows there. Give each piece the tiles within
+    cfg.neighbour_tiles of its road that no piece of its layer uses (the closest
+    piece wins); the usual clipping keeps only what is nearest that piece's road."""
+    if cfg.neighbour_tiles <= 0:
+        return
+    r = cfg.neighbour_tiles
+    ring = [np.array([r * f * np.cos(a), r * f * np.sin(a)]) for f in (0.5, 1.0) for a in np.arange(8) * np.pi / 4]
+    used = {(pc.layer, t) for pc in pieces for t in pc.tiles}
+    best: dict = {}  # (layer, tile) -> (distance, piece)
+    for j, pc in enumerate(pieces):
+        r0, r1 = pt_rng[pc.src]
+        i0 = max(r0, int(np.searchsorted(station, pc.sa)))
+        i1 = min(r1, int(np.searchsorted(station, pc.sb, side="right")))
+        P = points[i0:i1, :2]
+        if not len(P):
+            continue
+        g = grids[pc.src]
+        for off in ring:
+            for key in {tuple(k) for k in g.of(P + off)}:
+                if key not in g.tiles:
+                    continue
+                t = tile_key(pc.src, key) if mix is not None else key
+                if (pc.layer, t) in used:
+                    continue
+                c = g.lo(key) + g.cell / 2  # road to tile box (Chebyshev distance)
+                d = float(np.max(np.abs(P - c), axis=1).min() - g.cell / 2)
+                if (pc.layer, t) not in best or d < best[(pc.layer, t)][0]:
+                    best[(pc.layer, t)] = (d, j)
+    extra = collections.defaultdict(set)
+    for (_, t), (_, j) in best.items():
+        extra[j].add(t)
+    for j, ts in extra.items():
+        pieces[j].tiles = frozenset(pieces[j].tiles | ts)
+        pieces[j].extra = frozenset(ts)
+    if best:
+        rep.checks.append(
+            f"neighbour tiles: {len(best)} free tiles within {r:.0f} m of a road added to "
+            f"{len(extra)} pieces (terrain beside roads along tile edges): "
+            + ", ".join(f"{j}:{sorted((int(a), int(b)) for a, b in ts)}" for j, ts in sorted(extra.items()))
+        )
+
+
 def _host_twin(fs, n: str, foreign: str, host: str) -> str | None:
     """The host level's twin of another level's runtime virtual texture or RVT
     grass material (they read the level's ground colours, filled by a volume
@@ -545,6 +620,9 @@ def build_wp_stage(
         )
         for k, s in enumerate(states)
     ]
+    grp = _rigid_groups(pieces, rep)
+    group_list = list({id(g): g for g in grp}.values())  # each rigid group once
+    _add_neighbour_tiles(pieces, src.points, source_station, pt_rng, mix.grids if mix else [grid], mix, cfg, rep)
 
     def warp(j, P):
         """Join smoothing of piece j applied to world points (N,2|3), metres."""
@@ -606,10 +684,24 @@ def build_wp_stage(
     ROAD_HALF = float(np.median(src.width)) / 2 + 1.0
     tree_new_all = cKDTree(np.vstack(piece_new))
     tree_new = [cKDTree(p) for p in piece_new]
-    piece_box = [(p.min(0), p.max(0)) for p in piece_new]  # XY bounding box of each piece's road
+    # per rigid group: one tree over all its members' roads, the member of each
+    # point and the group's box. Built once here; pieces and their roads do not
+    # change afterwards, so nothing to invalidate.
+    grp_road: dict = {}
+    for g in group_list:
+        P_g = np.vstack([piece_new[k] for k in g])
+        own_g = np.repeat(np.asarray(g), [len(piece_new[k]) for k in g])
+        grp_road[id(g)] = (cKDTree(P_g), own_g, P_g.min(0), P_g.max(0))
+
+    def group_dist(j, xy, bound=np.inf):
+        """(distance to the nearest road of j's rigid group, that road's piece)."""
+        t, own, _, _ = grp_road[id(grp[j])]
+        d, i = t.query(np.atleast_2d(xy)[:, :2], distance_upper_bound=bound, workers=-1)
+        return d, own[np.minimum(i, len(own) - 1)]
 
     piece_of_all = np.repeat(np.arange(len(pieces)), [len(p) for p in piece_new])  # tree_new_all index -> piece
     tile_code = [np.array([int(iy) * 100_000 + int(ix) for iy, ix in pc.tiles], np.int64) for pc in pieces]
+    group_tile_code = [np.unique(np.concatenate([tile_code[k] for k in grp[j]])) for j in range(len(pieces))]
 
     def owns(j, src_pts_m, margin: float = 2.0, terrain: bool = False):
         """Is piece j's road (about) the nearest road to these source points
@@ -620,8 +712,8 @@ def build_wp_stage(
         that the other cannot fill: dropping it left holes at the joins."""
         q = np.atleast_2d(src_pts_m)
         q = to_new(j, q if q.shape[1] == 3 else np.c_[q[:, :2], np.zeros(len(q))])[:, :2]
-        d_own, _ = tree_new[j].query(q)
-        d_all, i_all = tree_new_all.query(q)
+        d_own, _ = group_dist(j, q)  # any road of j's rigid group
+        d_all, i_all = tree_new_all.query(q, workers=-1)
         ok = d_own <= d_all + margin
         if terrain and not ok.all():
             k_near = piece_of_all[i_all]
@@ -632,8 +724,27 @@ def build_wp_stage(
                 src_xy = (q[m_] - pk_.t[:2]) @ pk_.R[:2, :2]
                 g = grid.of(src_xy)
                 g[:, 0] += TILE_SRC * pk_.src  # mixed levels: tile keys carry the source
-                ok[np.flatnonzero(m_)] = ~np.isin(g[:, 0] * 100_000 + g[:, 1], tile_code[k])
+                # k's rigid group's tiles: a tile the group shares fills that spot
+                # even if another member brought it
+                ok[np.flatnonzero(m_)] = ~np.isin(g[:, 0] * 100_000 + g[:, 1], group_tile_code[k])
         return ok
+
+    def in_stretch(j, s):
+        """Stations s on the stretch of road of piece j's rigid group (with the
+        along-route slack at piece ends)."""
+        s = np.asarray(s)
+        ok = np.zeros(s.shape, bool)
+        for k in grp[j]:
+            ok |= (s >= pieces[k].sa - cfg.range_ext) & (s <= pieces[k].sb + cfg.range_ext)
+        return ok
+
+    def nearest_member(j, P_new_m) -> np.ndarray:
+        """Per new-layout point: the piece of j's rigid group whose road is
+        nearest (its join smoothing and seam heights apply there)."""
+        P = np.atleast_2d(P_new_m)
+        if len(grp[j]) == 1:
+            return np.full(len(P), j)
+        return group_dist(j, P)[1]
 
     def rigid_raw(j, p_m, rot):
         """Piece j's rigid transform only (tile and backdrop actors: their meshes
@@ -731,20 +842,40 @@ def build_wp_stage(
     # beside the road (one source spot is a hillside, the other a valley). Near
     # each ownership boundary, vertices are pulled towards the mean of both
     # surfaces (weight 1 at the boundary, 0 at seam_width into the own piece).
+    # terrain of each piece (new layout): its rigid group's tiles, each member's
+    # stretch with that member's join smoothing; shared by the group (a tile the
+    # group shares is clipped for all members, so a piece's seam blending must
+    # see the group's terrain, not only the tiles it brought itself)
     surf = {}
+    by_group: dict = {}
     for j, pc in enumerate(pieces):
+        key = tuple(grp[j])
+        if key in by_group:
+            if by_group[key] is not None:
+                surf[j] = by_group[key]
+            continue
+        g_tiles = frozenset().union(*(pieces[k].tiles for k in grp[j]))
         pts = []
         for k_src, m in src_meshes:
-            if k_src != pc.src or not len(m.vertices) or mesh_tile(k_src, m) not in pc.tiles:
+            if k_src != pc.src or not len(m.vertices) or mesh_tile(k_src, m) not in g_tiles:
                 continue
             U = m.vertices[:, [0, 2, 1]].astype(np.float64)
             _, ix = assign.query(U[:, :2], k_src)
             s_ = source_station[ix]
-            U = U[(s_ >= pc.sa - 150) & (s_ <= pc.sb + 150)]
-            pts.append(to_new(j, U))
+            for k in grp[j]:
+                # only terrain the clip keeps (stretch with slack, nearest road):
+                # seam blending aimed at clipped-away terrain (beyond a level's
+                # start, at another height) dug a trench along the other road
+                sel = (s_ >= pieces[k].sa - cfg.range_ext) & (s_ <= pieces[k].sb + cfg.range_ext)
+                if sel.any():
+                    idx = np.flatnonzero(sel)
+                    idx = idx[owns(k, U[idx], terrain=True)]
+                    if len(idx):
+                        pts.append(to_new(k, U[idx]))
+        by_group[key] = None
         if pts:
             P = np.vstack(pts)
-            surf[j] = (cKDTree(P[:, :2]), P[:, 2])
+            by_group[key] = surf[j] = (cKDTree(P[:, :2]), P[:, 2])
 
     # continuous height of each piece's terrain: mean height per 4 m cell, gaps
     # filled from the nearest cell, bilinear in between; plus the (bilinear)
@@ -755,7 +886,11 @@ def build_wp_stage(
 
     surf_grid = {}
     GC = 4.0
+    grid_of_sample: dict = {}  # a rigid group's members share one sample: one grid
     for j, (tr, z) in surf.items():
+        if id(tr) in grid_of_sample:
+            surf_grid[j] = grid_of_sample[id(tr)]
+            continue
         XY = tr.data
         lo_ = XY.min(0) - 48.0
         nx, ny = np.ceil((XY.max(0) + 48.0 - lo_) / GC).astype(int) + 1
@@ -770,7 +905,7 @@ def build_wp_stage(
         Zg = np.where(valid, S_ / np.maximum(N_, 1.0), 0.0)[jx, jy]
         gx = lo_[0] + GC * np.arange(nx)
         gy = lo_[1] + GC * np.arange(ny)
-        surf_grid[j] = (
+        surf_grid[j] = grid_of_sample[id(tr)] = (
             RegularGridInterpolator((gx, gy), Zg, bounds_error=False, fill_value=np.nan),
             RegularGridInterpolator((gx, gy), dist * GC, bounds_error=False, fill_value=1e9),
         )
@@ -798,19 +933,25 @@ def build_wp_stage(
         dz = np.zeros(len(P))
         if cfg.seam_width <= 0:
             return dz
-        d_j, _ = tree_new[j].query(P[:, :2])
+        d_j, _ = group_dist(j, P)  # j's group's nearest road
         # w > 0 needs d_b < d_j + 2 seam_width: pieces whose road is farther from
         # every point contribute nothing (skipped), and queries stop at that bound
         # (an infinite distance gives w = 0, as the exact one would)
         reach = float(d_j.max()) + 2.0 * cfg.seam_width
         lo_p, hi_p = P[:, :2].min(0), P[:, :2].max(0)
-        for b in range(len(pieces)):
-            if b == j:
+        # once per other rigid group (its members share one terrain; blending
+        # towards each member counted it several times), at its nearest road;
+        # j's own group has the same terrain: nothing to blend
+        for g in group_list:
+            if j in g:
                 continue
-            lo_b, hi_b = piece_box[b]
+            t_g, _, lo_b, hi_b = grp_road[id(g)]
             if np.any(lo_b - reach > hi_p) or np.any(hi_b + reach < lo_p):
                 continue
-            d_b, _ = tree_new[b].query(P[:, :2], distance_upper_bound=reach)
+            d_b, _ = t_g.query(P[:, :2], distance_upper_bound=reach, workers=-1)
+            if not np.isfinite(d_b).any():
+                continue
+            b = g[0]  # the group's terrain (shared sample)
             w = np.clip(1.0 - (d_b - d_j) / 2.0 / cfg.seam_width, 0.0, 1.0)
             near = w > 0
             if not near.any():
@@ -1322,12 +1463,7 @@ def build_wp_stage(
         def keep(cen_cm, pc=pc, j=j):
             d, idx = assign.tree.query(cen_cm[:, :2] / 100)
             s = source_station[idx]
-            return (
-                (s >= pc.sa - cfg.range_ext)
-                & (s <= pc.sb + cfg.range_ext)
-                & lat_ok(s, d, cfg.terrain_clip)
-                & owns(j, cen_cm / 100)
-            )
+            return in_stretch(j, s) & lat_ok(s, d, cfg.terrain_clip) & owns(j, cen_cm / 100)
 
         nbm, hs = transform_mesh(mb, pc.R, pc.t * 100, None if cfg.debug_no_clip else keep)
         payloads[ws.main][i] = nbm
@@ -1349,12 +1485,7 @@ def build_wp_stage(
             w = (cen_cm + pivot_cm) / 100
             d, idx = assign.query(w[:, :2], pc.src)
             s = source_station[idx]
-            return (
-                (s >= pc.sa - cfg.range_ext)
-                & (s <= pc.sb + cfg.range_ext)
-                & lat_ok(s, d, lim)
-                & owns(j, w, terrain=True)
-            )
+            return in_stretch(j, s) & lat_ok(s, d, lim) & owns(j, w, terrain=True)
 
         return keep
 
@@ -1383,11 +1514,15 @@ def build_wp_stage(
             pc_, pv_ = pieces[j], tile_pivot[key]
 
             def local_fn(P, pc_=pc_, pv_=pv_, j=j):
-                # mesh-local cm -> new world (rigid + join smoothing + seam height) -> mesh-local cm
+                # mesh-local cm -> new world (rigid + join smoothing + seam height) -> mesh-local cm;
+                # smoothing and seam height of the group member nearest each vertex
                 Wn = ((P + pv_) / 100) @ pc_.R.T + pc_.t
-                if pc_.shears:
-                    Wn = warp(j, Wn)
-                Wn[:, 2] += seam_dz(j, Wn)
+                near = nearest_member(j, Wn)
+                for k in np.unique(near):
+                    m_ = near == k
+                    if pieces[k].shears:
+                        Wn[m_] = warp(int(k), Wn[m_])
+                    Wn[m_, 2] += seam_dz(int(k), Wn[m_])
                 return ((Wn - pc_.t) @ pc_.R) * 100 - pv_
 
             nb, mx = warp_payload(nb, local_fn)
@@ -1678,13 +1813,11 @@ def build_wp_stage(
                 if j is None:
                     continue
                 pc = pieces[j]
-                keep = (
-                    (s >= pc.sa - cfg.range_ext)
-                    & (s <= pc.sb + cfg.range_ext)
-                    & lat_ok(s, d, lim)
-                    & owns(j, cen, terrain=True)
-                )
-                ks.append(np.where(keep, j, -1))
+                keep = in_stretch(j, s) & lat_ok(s, d, lim) & owns(j, cen, terrain=True)
+                kk_ = np.where(keep, j, -1)
+                if keep.any() and len(grp[j]) > 1:  # each triangle with its nearest group member
+                    kk_[keep] = nearest_member(j, cen[keep] @ pc.R.T + pc.t)
+                ks.append(kk_)
         elif re.search(rb"Terrain\d{4}", m.soft_sub):
             if filler_h is not None:
                 mt_ = re.search(rb"Terrain(\d{4})", m.soft_sub)
