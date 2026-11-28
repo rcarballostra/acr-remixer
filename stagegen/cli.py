@@ -212,9 +212,6 @@ def _build_wp(a, paks: str) -> int:
         # several levels of one rally as one source (experimental)
         from .mix import combine
 
-        if not (getattr(a, "sequence", None) or getattr(a, "concat", False)):
-            print("error: mixing levels needs --sequence (with Level:a-b pieces) or --concat")
-            return 1
         srcs = [ws] + [load_wp_source(fs, lv) for lv in a.mix]
         grids = [grid] + [TileGrid.from_baked(W.read_baked_raw(Package(fs.read(s.baked)))[0]) for s in srcs[1:]]
         mix = combine(srcs, grids, 2.0, 0.0, cfg.max_len)
@@ -232,8 +229,8 @@ def _build_wp(a, paks: str) -> int:
                 for x, y, _ in seq
             )
         print(
-            f"mixed levels: {', '.join(s.stage.name for s in srcs)} ({len(cuts)} cuts, {len(ranges)} pieces); "
-            f"sequence {a.sequence}"
+            f"mixed levels: {', '.join(s.stage.name for s in srcs)} ({len(cuts)} cuts, {len(ranges)} pieces)"
+            + (f"; sequence {a.sequence}" if getattr(a, "sequence", None) else "; searching a layout across them")
         )
     print(
         f"{st.name}: {(len(st.points) - 1) * 2 / 1000:.2f} km, {len(grid.tiles)} tiles of {grid.cell:.0f} m, "
@@ -287,7 +284,14 @@ def _build_wp(a, paks: str) -> int:
                 f"(joins close together): {', '.join(short)}"
             )
     else:
+        # (mixed levels: the joined route starts at the host's start and ends at
+        # the last level's finish; in between only pieces from crossing to
+        # crossing, so the other levels' start/finish areas stay out)
         best = tile_search(st, ranges, cuts, cfg)
+        if best is not None and mix is not None:
+            from .mix import assign_layers
+
+            assign_layers(mix, list(best.chain()))
     if best is None:
         src_km = (len(st.points) - 1) * 2 / 1000
         uses = max(1, getattr(a, "max_uses", 1))
@@ -324,7 +328,12 @@ def _build_wp(a, paks: str) -> int:
             f"note: {a.length / 1000:.1f} km is not achievable from {a.level}; using the closest: "
             f"{best.length / 1000:.2f} km"
         )
-    order = " ".join(p.segment_id.split("#")[1] + ("r" if p.reversed else "") for p in layout.pieces)
+    order = " ".join(
+        ("" if p.segment_id.split("#")[0] == a.level else _short(p.segment_id.split("#")[0]) + ":")
+        + p.segment_id.split("#")[1]
+        + ("r" if p.reversed else "")
+        for p in layout.pieces
+    )
     print(
         f"layout {layout.length / 1000:.2f} km in {time.time() - t:.1f}s: pieces {order}, "
         f"kinks {', '.join(f'{k:+.0f}' for k in best.kinks)} deg, {len(layout.pacenotes)} calls"
