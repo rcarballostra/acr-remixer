@@ -76,7 +76,7 @@ local function cam_text()
     return l and string.format("(%.0f, %.0f, %.0f)", l.X / 100, l.Y / 100, l.Z / 100) or "?"
 end
 
--- tour state machine; ticks every 0.5 s, each tick's work runs on the game thread
+-- tour state machine; ticks every 0.25 s, each tick's work runs on the game thread
 local state, points, i, t, done = "wait_car", nil, 0, 0, false
 local function step()
     if done then return end
@@ -96,10 +96,10 @@ local function step()
         else
             t = 0
         end
-    elseif state == "settle" and t >= 4 then
+    elseif state == "settle" and t >= 8 then
         if not debug_cam_active() then console("ToggleDebugCamera") end
         state, t = "cam", 0
-    elseif state == "cam" and t >= 4 then               -- debug camera exists after a moment
+    elseif state == "cam" and t >= 8 then               -- debug camera exists after a moment
         state, i, t = "move", 0, 0
     elseif state == "move" then
         i = i + 1
@@ -112,11 +112,11 @@ local function step()
         end
         place(points[i])
         state, t = "hold", 0
-    elseif state == "hold" and t >= 3 then              -- 1.5 s to stream (all cells are loaded), then shoot
+    elseif state == "hold" and t >= 4 then              -- 1 s to stream (all cells are loaded), then shoot
         print(string.format("[StageTest] at %s want=(%.0f, %.0f) cam=%s\n", points[i][1],
             points[i][2] / 100, points[i][3] / 100, cam_text()))
         state, t = "shot", 0
-    elseif state == "shot" and t >= 2 then              -- host grabs within 0.5 s
+    elseif state == "shot" and t >= 3 then              -- host grabs within 0.75 s
         state = "move"
     end
 end
@@ -130,7 +130,7 @@ StageTestAPI = { console = console, place = place, restart = restart, insts = in
 local T0 = os.time()
 local function warm() return os.time() - T0 >= 20 end
 
-LoopAsync(500, function()
+LoopAsync(250, function()
     if not warm() then return false end
     ExecuteInGameThread(function()
         local ok, err = pcall(step)

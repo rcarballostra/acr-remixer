@@ -62,6 +62,8 @@ def main():
         help="pick rally #R (Alsace=1 ... Wales=6 with one mod rally first) and stage tile #T first",
     )
     ap.add_argument("--points", default=None, metavar="FILE", help="extra tour points (see acr_shots.py --points)")
+    ap.add_argument("--only-points", action="store_true", help="tour just the --points (e.g. a stock level)")
+    ap.add_argument("--keep-running", action="store_true", help="leave the game running after the tour")
     a = ap.parse_args()
     if a.in_car:
         a.from_fp = True  # no restart or menus; after_fp skips "Start Session"
@@ -75,7 +77,10 @@ def main():
         kill()
         subprocess.run([py, "-m", "stagegen.cli", "install", a.build], cwd=os.path.join(HERE, ".."), check=True)
     subprocess.run(
-        [py, os.path.join(HERE, "acr_shots.py"), "--build", a.build, "--every", str(a.every), "--prepare"], check=True
+        [py, os.path.join(HERE, "acr_shots.py"), "--build", a.build, "--every", str(a.every), "--prepare"]
+        + (["--points", a.points] if a.points else [])
+        + (["--only-points"] if a.only_points else []),
+        check=True,
     )
     if not a.from_fp:
         if os.path.exists(UI):
@@ -240,12 +245,16 @@ def after_fp(a, py, press, pad, fp):
             [py, os.path.join(HERE, "acr_autopilot.py"), "--utoc", utoc, "--build", a.build, "--out", out], check=True
         )
         return
-    extra = ["--points", a.points] if a.points else []
+    extra = (["--points", a.points] if a.points else []) + (["--only-points"] if a.only_points else [])
     subprocess.run(
         [py, os.path.join(HERE, "acr_shots.py"), "--build", a.build, "--every", str(a.every), "--timeout", "600"]
         + extra,
         check=True,
     )
+    if not a.keep_running:  # a game left running (debug camera, 5 GB) slowed the next build tenfold
+        from acr_harness import kill
+
+        kill()
 
 
 if __name__ == "__main__":

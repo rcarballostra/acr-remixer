@@ -77,9 +77,12 @@ def main():
         metavar="FILE",
         help="extra points ('label x y z yaw' in m / degrees; the camera sits 15 m behind, 6 m up), after the route's",
     )
+    ap.add_argument(
+        "--only-points", action="store_true", help="just the --points (e.g. in a stock level), no route points"
+    )
     a = ap.parse_args()
     mod = install_mod()
-    pts = points_for(a.build, a.every)
+    pts = [] if a.only_points else points_for(a.build, a.every)
     if a.points:
         for line in open(a.points):
             lab, x, y, z, yaw = line.split()
@@ -103,7 +106,7 @@ def main():
     open(go, "w").close()  # tour starts now (the car must have driven off the start line)
     got, t0 = [], time.time()
     while time.time() - t0 < a.timeout:
-        time.sleep(0.5)
+        time.sleep(0.1)
         if not os.path.exists(LOG):
             continue
         if os.path.getsize(LOG) < pos:
@@ -115,7 +118,7 @@ def main():
         for part in new.split("[StageTest] ")[1:]:
             if part.startswith("at "):
                 lab = part[3:].split(" ")[0]
-                time.sleep(0.4)
+                time.sleep(0.1)
                 path = os.path.join(a.out, f"{len(got):02d}_{lab}.jpg")
                 shot(path, 480)
                 got.append((lab, path))
