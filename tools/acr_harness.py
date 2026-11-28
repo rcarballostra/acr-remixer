@@ -48,6 +48,8 @@ def acr_running() -> bool:
 
 
 def kill():
+    # an open crash reporter (after a crash) makes Steam refuse the next launch
+    subprocess.run(["taskkill", "/F", "/IM", "CrashReportClient.exe"], capture_output=True)
     subprocess.run(["taskkill", "/F", "/IM", "acr.exe"], capture_output=True)
     for _ in range(20):
         if not acr_running():
