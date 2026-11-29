@@ -91,8 +91,10 @@ struct Prefs {
     /// build `sequence` (pieces like "0-1 7-11 2-7r 18-19") instead of searching
     use_sequence: bool,
     sequence: String,
-    /// a share code (R2:...) to rebuild instead of searching; empty = use the form
+    /// a share code (R2:/R3:...) to rebuild instead of searching; empty = use the form
     code: String,
+    /// experimental: other stages whose roads are mixed in (`--mix`), host = `stage`
+    mix: Vec<String>,
     forest: bool,
     grass: bool,
     foliage: bool,
@@ -139,6 +141,7 @@ impl Default for Prefs {
             use_sequence: false,
             sequence: String::new(),
             code: String::new(),
+            mix: Vec::new(),
             forest: true,
             grass: true,
             foliage: true,
@@ -186,6 +189,14 @@ fn prefs_with_params(base: &Prefs, params: &serde_json::Value) -> Prefs {
     p.foliage = params["foliage"].as_bool().unwrap_or(true);
     // stages built since share codes exist rebuild from their code (exactly the same pieces)
     p.code = params["code"].as_str().unwrap_or("").to_string();
+    p.mix = params["mix"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     p
 }
 
@@ -257,15 +268,21 @@ fn norm_code(code: &str) -> String {
     code.split_whitespace().collect()
 }
 
-/// The source level named in an R2 share code.
-fn code_level(code: &str) -> Option<String> {
+/// The source levels named in a share code: one (R2), or the host and the
+/// mixed-in levels (R3: `Host+Other+...`).
+fn code_levels(code: &str) -> Option<Vec<String>> {
     let c = norm_code(code);
     let mut parts = c.split(':');
-    (parts.next()?.eq_ignore_ascii_case("R2")).then_some(())?;
-    parts
-        .next()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.to_string())
+    let ver = parts.next()?.to_ascii_uppercase();
+    let levels: Vec<String> = parts.next()?.split('+').map(String::from).collect();
+    if levels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    match (ver.as_str(), levels.len()) {
+        ("R2", 1) => Some(levels),
+        ("R3", n) if n >= 2 => Some(levels),
+        _ => None,
+    }
 }
 
 /// Output folder of a build (matches the backend's naming).
@@ -274,8 +291,13 @@ fn build_dir(p: &Prefs, seed: u32) -> PathBuf {
     if !p.code.trim().is_empty() {
         return base.join(format!("{}_code{}", p.stage, fnv_tag(&norm_code(&p.code))));
     }
+    // = backend _out_dir: mixed stages carry every level in the name
+    let lv = std::iter::once(p.stage.as_str())
+        .chain(p.mix.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("+");
     if p.use_sequence && !p.sequence.trim().is_empty() {
-        return base.join(format!("{}_seq{}", p.stage, seq_tag(&p.sequence)));
+        return base.join(format!("{lv}_seq{}", seq_tag(&p.sequence)));
     }
     let uses = if p.max_uses > 1 {
         format!("_x{}", p.max_uses)
@@ -287,10 +309,7 @@ fn build_dir(p: &Prefs, seed: u32) -> PathBuf {
         Some(m) => format!("_p{m}"),
         None => String::new(),
     };
-    base.join(format!(
-        "{}_seed{seed}_{:.0}m{uses}{piece}",
-        p.stage, p.length_m
-    ))
+    base.join(format!("{lv}_seed{seed}_{:.0}m{uses}{piece}", p.length_m))
 }
 
 const FW_RULE: &str = "acr-stagegen: block ACR online";
@@ -1247,12 +1266,18 @@ impl App {
             // the code fixes level, pieces and foliage (the backend ignores the rest)
             args.push("--code".into());
             args.push(norm_code(&p.code));
-        } else if p.use_sequence && !p.sequence.trim().is_empty() {
-            args.push("--sequence".into());
-            args.push(norm_sequence(&p.sequence));
-        } else if p.max_uses > 1 {
-            args.push("--max-uses".into());
-            args.push(p.max_uses.to_string());
+        } else {
+            for m in &p.mix {
+                args.push("--mix".into());
+                args.push(m.clone());
+            }
+            if p.use_sequence && !p.sequence.trim().is_empty() {
+                args.push("--sequence".into());
+                args.push(norm_sequence(&p.sequence));
+            } else if p.max_uses > 1 {
+                args.push("--max-uses".into());
+                args.push(p.max_uses.to_string());
+            }
         }
         args.extend(min_piece_args(&p));
         if !p.forest {
@@ -1796,6 +1821,31 @@ impl eframe::App for App {
                         ui.selectable_value(&mut p.stage, id.to_string(), format!("{name}{tag}"));
                     }
                 });
+                p.mix.retain(|m| *m != p.stage);
+                egui::CollapsingHeader::new(if p.mix.is_empty() {
+                    "Mix in other stages".to_string()
+                } else {
+                    format!("Mix in other stages ({})", p.mix.len())
+                })
+                .id_salt("mix")
+                .default_open(!p.mix.is_empty())
+                .show(ui, |ui| {
+                    ui.small(
+                        "Experimental: the stage above is the start and finish, roads from these \
+                         stages (any rally) are joined in between. Each mixed stage costs memory \
+                         in the game.",
+                    );
+                    for (id, name) in STAGES.iter().filter(|s| s.0 != p.stage) {
+                        let mut on = p.mix.iter().any(|m| m == id);
+                        if ui.checkbox(&mut on, *name).changed() {
+                            if on {
+                                p.mix.push(id.to_string());
+                            } else {
+                                p.mix.retain(|m| m != id);
+                            }
+                        }
+                    }
+                });
                 if ui.button("List pieces / inspect stock map")
                     .on_hover_text("Load every source road section, its section IDs and the full elevation profile")
                     .clicked()
@@ -2017,19 +2067,24 @@ impl eframe::App for App {
                     Generate").clicked()
                 {
                     let input = norm_code(&self.code_input);
-                    if let Some(level) = code_level(&input) {
-                        if STAGES.iter().any(|s| s.0 == level) {
-                            self.prefs.stage = level;
+                    if let Some(levels) = code_levels(&input) {
+                        let missing: Vec<&String> =
+                            levels.iter().filter(|l| !STAGES.iter().any(|s| s.0 == l.as_str())).collect();
+                        if missing.is_empty() {
+                            self.prefs.stage = levels[0].clone();
+                            self.prefs.mix = levels[1..].to_vec();
                             self.prefs.code = input;
                             self.share_note = Some("Code loaded: press Generate to build that stage.".into());
                         } else {
-                            self.share_note = Some(format!("This code is for a stage not in this version: {level}"));
+                            let m: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+                            self.share_note =
+                                Some(format!("This code is for a stage not in this version: {}", m.join(", ")));
                         }
                     } else if input.contains('/') && apply_share_code(&mut self.prefs, &input).is_ok() {
                         self.share_note = Some("An old code (ACR Remixer 0.1.x): its settings are loaded, but this \
                             version finds a different stage with them. Ask for a new code.".into());
                     } else {
-                        self.share_note = Some("Not a share code (they start with R2:).".into());
+                        self.share_note = Some("Not a share code (they start with R2: or R3:).".into());
                     }
                 }
             });
@@ -2272,7 +2327,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_piece_to_sequence, build_dir, code_level, forward_pipe_lines, norm_code,
+        append_piece_to_sequence, build_dir, code_levels, forward_pipe_lines, norm_code,
         parse_source_preview, Prefs, SourcePiece,
     };
 
@@ -2280,17 +2335,42 @@ mod tests {
 
     #[test]
     fn share_code_level_and_whitespace() {
-        assert_eq!(code_level(CODE).as_deref(), Some("WalesS4HafrenSouth"));
+        let hs = Some(vec!["WalesS4HafrenSouth".to_string()]);
+        assert_eq!(code_levels(CODE), hs);
         assert_eq!(
-            code_level(&format!(" {}\n{} ", &CODE[..30], &CODE[30..])).as_deref(),
-            Some("WalesS4HafrenSouth")
+            code_levels(&format!(" {}\n{} ", &CODE[..30], &CODE[30..])),
+            hs
         );
         assert_eq!(
             norm_code(&format!("{}\n {}", &CODE[..30], &CODE[30..])),
             CODE
         );
-        assert_eq!(code_level("WalesS4HafrenSouth/4500/1/FGL"), None);
-        assert_eq!(code_level("R2::x"), None);
+        assert_eq!(code_levels("WalesS4HafrenSouth/4500/1/FGL"), None);
+        assert_eq!(code_levels("R2::x"), None);
+    }
+
+    #[test]
+    fn mixed_share_code_names_every_level() {
+        let c = "R3:WalesS4HafrenSouth+GreeceS3Elatia:0-318,1@200-900r:FGL:a3f1.b2c4:K7";
+        assert_eq!(
+            code_levels(c),
+            Some(vec!["WalesS4HafrenSouth".into(), "GreeceS3Elatia".into()])
+        );
+        assert_eq!(code_levels("R3:WalesS4HafrenSouth:0-1:FGL:a3f1:K7"), None);
+        assert_eq!(code_levels("R2:A+B:0-1:FGL:a3f1.b2c4:K7"), None);
+    }
+
+    #[test]
+    fn mixed_build_folder_matches_the_backend() {
+        // the backend (_out_dir) joins every level with '+'
+        let p = Prefs {
+            stage: "WalesS4HafrenSouth".into(),
+            out_dir: "out".into(),
+            length_m: 5000.0,
+            mix: vec!["GreeceS3Elatia".into()],
+            ..Default::default()
+        };
+        assert!(build_dir(&p, 1).ends_with("WalesS4HafrenSouth+GreeceS3Elatia_seed1_5000m"));
     }
 
     #[test]

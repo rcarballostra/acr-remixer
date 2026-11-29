@@ -173,11 +173,15 @@ def _out_dir(a) -> str:
         return os.path.join(a.out, f"{a.level}_seed{a.seed}")
     if getattr(a, "code", None):
         return os.path.join(a.out, f"{a.level}_code{_code_tag(a)}")
+    # mixed stages: every level in the name (the GUI's build_dir does the same)
+    lv = "+".join([a.level, *(getattr(a, "mix", None) or [])])
+    if getattr(a, "concat", False):
+        lv += "_concat"
     if getattr(a, "sequence", None):
-        return os.path.join(a.out, f"{a.level}_seq{_seq_tag(a)}")
+        return os.path.join(a.out, f"{lv}_seq{_seq_tag(a)}")
     uses = getattr(a, "max_uses", 1)
     return os.path.join(
-        a.out, f"{a.level}_seed{a.seed}_{int(a.length)}m" + (f"_x{uses}" if uses > 1 else "") + _piece_tag(a, "_p")
+        a.out, f"{lv}_seed{a.seed}_{int(a.length)}m" + (f"_x{uses}" if uses > 1 else "") + _piece_tag(a, "_p")
     )
 
 
@@ -238,19 +242,30 @@ def _build_wp(a, paks: str) -> int:
     )
     t = time.time()
     if getattr(a, "share", None):
-        from .sharecode import ShareCodeError, fingerprint, to_sequence
+        from .sharecode import ShareCodeError, fingerprint, to_mixed_sequence, to_sequence
 
-        if fingerprint(st) != a.share.fingerprint:
-            print(
-                "warning: share code: this stage's data differs from where the code was made "
-                "(game update or different version); the result may differ"
-            )
+        srcs_ = [ws.stage] if mix is None else [s.stage for s in mix.sources]
+        for s_, fp_ in zip(srcs_, (a.share.fingerprint, *a.share.mix_fingerprints)):
+            if fingerprint(s_) != fp_:
+                print(
+                    f"warning: share code: {s_.name}'s data differs from where the code was made "
+                    "(game update or different version); the result may differ"
+                )
         try:
-            seq = to_sequence(a.share.pieces, [c.s for c in cuts])
+            if mix is None:
+                seq = to_sequence(a.share.pieces, [c.s for c in cuts])
+            else:
+                seq = to_mixed_sequence(a.share, [c.s for c in cuts], mix.cut_src, mix.cut_off, mix.s_off)
         except ShareCodeError as e:
             print(f"error: share code: {e}")
             return 1
-        a.sequence = " ".join(f"{x}-{y}{'r' if r else ''}" for x, y, r in seq)
+
+        def _tok(x, y, r):
+            k = 0 if mix is None else mix.cut_src[x]
+            o = 0 if mix is None else mix.cut_off[k]
+            return (f"{mix.level_of_cut(x)}:" if k else "") + f"{x - o}-{y - o}{'r' if r else ''}"
+
+        a.sequence = " ".join(_tok(*t) for t in seq)
         print(f"share code -> pieces {a.sequence}")
     if getattr(a, "sequence", None):
         # a given piece sequence instead of the search (e.g. one hard piece many
@@ -341,22 +356,20 @@ def _build_wp(a, paks: str) -> int:
     # the share code of exactly this stage (pieces by metres on the source route)
     from .sharecode import fingerprint, foliage_flags, from_states
 
-    if mix is None:
-        share_code = from_states(
-            a.level,
-            list(reversed(list(best.chain()))),
-            cuts,
-            foliage_flags(
-                not getattr(a, "no_forest", False),
-                not getattr(a, "no_grass", False),
-                not getattr(a, "no_foliage", False),
-            ),
-            fingerprint(st),
-        )
-        print(f"share code: {share_code}")
-    else:
-        share_code = ""  # share codes cover one level so far
-        print("share code: none (mixed levels)")
+    share_code = from_states(
+        a.level,
+        list(reversed(list(best.chain()))),
+        cuts,
+        foliage_flags(
+            not getattr(a, "no_forest", False),
+            not getattr(a, "no_grass", False),
+            not getattr(a, "no_foliage", False),
+        ),
+        fingerprint(ws.stage),
+        mix=mix,
+        mix_fps=[fingerprint(s.stage) for s in mix.sources[1:]] if mix is not None else (),
+    )
+    print(f"share code: {share_code}")
     out = _out_dir(a)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "layout.json"), "w") as f:
@@ -515,6 +528,8 @@ def _build(a) -> int:
             print(f"error: share code: {e}")
             return 1
         a.level = a.share.level
+        a.mix = list(a.share.mix) or None
+        a.concat = False
         a.no_forest, a.no_grass, a.no_foliage = (not a.share.forest, not a.share.grass, not a.share.foliage_tool)
         a.sequence = None
     rc = _build_impl(a)

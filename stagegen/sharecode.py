@@ -11,6 +11,12 @@
     |  source level
     format version
 
+Mixed stages (pieces from several levels, R3) list every level and tag each
+piece with its level's index (none = the host's, the first), metres along
+that level's own route; one fingerprint per level:
+
+    R3:WalesS4HafrenSouth+GreeceS3Elatia:0-318,1@200-900r,1563-2805:FGL:a3f1.b2c4:K7
+
 A seed only says how to search; any change to the search gives another stage.
 A code lists the pieces by distance along the original route instead, so it
 rebuilds the same stage with later versions, and is snapped to the nearest
@@ -27,6 +33,7 @@ from dataclasses import dataclass
 import numpy as np
 
 VERSION = "R2"
+VERSION_MIXED = "R3"
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # base32 without 0/O, 1/I
 SNAP_TOLERANCE_M = 10.0
 
@@ -45,6 +52,12 @@ class ShareCode:
     pieces: tuple[tuple[int, int, bool], ...]  # (start m, end m, reversed), start < end
     foliage: str  # e.g. "FGL", "F-L"
     fingerprint: str
+    mix: tuple[str, ...] = ()  # the other levels of a mixed stage (R3)
+    mix_fingerprints: tuple[str, ...] = ()
+    piece_src: tuple[int, ...] = ()  # per piece: 0 = level, k = mix[k-1] (empty: all 0)
+
+    def src_of(self, i: int) -> int:
+        return self.piece_src[i] if self.piece_src else 0
 
     @property
     def forest(self) -> bool:
@@ -81,17 +94,29 @@ def foliage_flags(forest: bool, grass: bool, foliage_tool: bool) -> str:
     return ("F" if forest else "-") + ("G" if grass else "-") + ("L" if foliage_tool else "-")
 
 
-def encode(level: str, pieces, foliage: str, fp: str) -> str:
-    """pieces: iterable of (start m, end m, reversed) along the source route."""
+def encode(level: str, pieces, foliage: str, fp: str, mix=(), mix_fps=(), piece_src=None) -> str:
+    """pieces: iterable of (start m, end m, reversed) along the source route.
+    Mixed stages: mix = the other levels, mix_fps their fingerprints,
+    piece_src[i] = 0 for the host, k for mix[k-1] (metres along that level)."""
+    pieces = list(pieces)
+    src = list(piece_src) if piece_src is not None else [0] * len(pieces)
+    if len(src) != len(pieces) or any(not 0 <= k <= len(mix) for k in src):
+        raise ValueError("piece sources don't match the levels")
+    if len(mix_fps) != len(mix):
+        raise ValueError("one fingerprint per mixed level")
     toks = []
-    for a, b, rev in pieces:
+    for (a, b, rev), k in zip(pieces, src):
         a, b = int(round(a)), int(round(b))
         if not 0 <= a < b:
             raise ValueError(f"bad piece {a}-{b}")
-        toks.append(f"{a}-{b}{'r' if rev else ''}")
+        toks.append(f"{f'{k}@' if k else ''}{a}-{b}{'r' if rev else ''}")
     if not toks:
         raise ValueError("a stage needs at least one piece")
-    body = f"{VERSION}:{level}:{','.join(toks)}:{foliage}:{fp}"
+    if mix:
+        levels, fps = "+".join([level, *mix]), ".".join([fp, *mix_fps])
+        body = f"{VERSION_MIXED}:{levels}:{','.join(toks)}:{foliage}:{fps}"
+    else:
+        body = f"{VERSION}:{level}:{','.join(toks)}:{foliage}:{fp}"
     return f"{body}:{_checksum(body)}"
 
 
@@ -105,23 +130,43 @@ def decode(code: str) -> ShareCode:
             )
         raise ShareCodeError("not a share code (they start with R2:)")
     parts = code.split(":")
-    if parts[0].upper() != VERSION:
-        raise ShareCodeError(f"share code version {parts[0]} is not supported by this version (expects {VERSION})")
+    ver = parts[0].upper()
+    if ver not in (VERSION, VERSION_MIXED):
+        raise ShareCodeError(
+            f"share code version {parts[0]} is not supported by this version (expects {VERSION} or {VERSION_MIXED})"
+        )
     if len(parts) != 6:
-        raise ShareCodeError("incomplete share code (expected R2:stage:pieces:foliage:fingerprint:check)")
-    _, level, toks, foliage, fp, check = parts
+        raise ShareCodeError(f"incomplete share code (expected {ver}:stage:pieces:foliage:fingerprint:check)")
+    _, levels, toks, foliage, fps, check = parts
     if _checksum(":".join(parts[:5])) != check.upper():
         raise ShareCodeError("the share code has a typo (checksum doesn't match)")
     if len(foliage) != 3 or any(c not in ok for c, ok in zip(foliage, ("F-", "G-", "L-"))):
         raise ShareCodeError(f"bad foliage flags {foliage!r}")
-    pieces = []
+    names, fpl = levels.split("+"), fps.split(".")
+    if ver == VERSION and (len(names) != 1 or len(fpl) != 1):
+        raise ShareCodeError("an R2 share code names one stage")
+    if ver == VERSION_MIXED and (len(names) < 2 or len(fpl) != len(names) or not all(names)):
+        raise ShareCodeError("a mixed (R3) share code names every stage and one fingerprint each")
+    pieces, src = [], []
     for tok in toks.split(","):
-        rev = tok.endswith("r")
-        a, sep, b = tok.rstrip("r").partition("-")
+        k, at, rest = tok.rpartition("@")
+        if at and not (ver == VERSION_MIXED and k.isdigit() and 0 < int(k) < len(names)):
+            raise ShareCodeError(f"bad piece {tok!r}")
+        rev = rest.endswith("r")
+        a, sep, b = rest.rstrip("r").partition("-")
         if not (sep and a.isdigit() and b.isdigit() and int(a) < int(b)):
             raise ShareCodeError(f"bad piece {tok!r}")
         pieces.append((int(a), int(b), rev))
-    return ShareCode(level, tuple(pieces), foliage, fp.lower())
+        src.append(int(k) if at else 0)
+    return ShareCode(
+        names[0],
+        tuple(pieces),
+        foliage,
+        fpl[0].lower(),
+        tuple(names[1:]),
+        tuple(f.lower() for f in fpl[1:]),
+        tuple(src) if ver == VERSION_MIXED else (),
+    )
 
 
 def to_sequence(pieces, cut_stations, tolerance: float = SNAP_TOLERANCE_M) -> list[tuple[int, int, bool]]:
@@ -144,7 +189,31 @@ def to_sequence(pieces, cut_stations, tolerance: float = SNAP_TOLERANCE_M) -> li
     return out
 
 
-def from_states(level: str, states, cuts, foliage: str, fp: str) -> str:
-    """The code of a built layout (states in driving order, as the search returns them)."""
-    pieces = [(cuts[s.rng.a].s, cuts[s.rng.b].s, bool(s.piece.reversed)) for s in states]
-    return encode(level, pieces, foliage, fp)
+def to_mixed_sequence(code: ShareCode, cut_stations, cut_src, cut_off, s_off, tolerance: float = SNAP_TOLERANCE_M):
+    """Snap a mixed code's pieces to the joined cut indices of a Mix (its
+    levels in the code's order): [(a, b, reversed)]."""
+    s = np.asarray(cut_stations, dtype=np.float64)
+    src = np.asarray(cut_src)
+    out = []
+    for i, (a_m, b_m, rev) in enumerate(code.pieces):
+        k = code.src_of(i)
+        mine = np.flatnonzero(src == k)
+        (x, y, r) = to_sequence([(a_m, b_m, rev)], s[mine] - s_off[k], tolerance)[0]
+        out.append((int(mine[x]), int(mine[y]), r))
+    return out
+
+
+def from_states(level: str, states, cuts, foliage: str, fp: str, mix=None, mix_fps=()) -> str:
+    """The code of a built layout (states in driving order, as the search
+    returns them). mix: the Mix of a mixed stage (pieces in metres along their
+    own level's route)."""
+    if mix is None:
+        pieces = [(cuts[s.rng.a].s, cuts[s.rng.b].s, bool(s.piece.reversed)) for s in states]
+        return encode(level, pieces, foliage, fp)
+    pieces, src = [], []
+    for s in states:
+        k = mix.cut_src[s.rng.a]
+        pieces.append((cuts[s.rng.a].s - mix.s_off[k], cuts[s.rng.b].s - mix.s_off[k], bool(s.piece.reversed)))
+        src.append(k)
+    others = [ws.stage.name for ws in mix.sources[1:]]
+    return encode(level, pieces, foliage, fp, others, mix_fps, src)
