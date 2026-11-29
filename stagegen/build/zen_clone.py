@@ -140,9 +140,22 @@ def clone_static_mesh_actors(
         q for q in range(0, len(c_pl) - 3) if struct.unpack_from("<i", c_pl, q)[0] < 0 and q + 4 <= c_pl.find(loc_b)
     ]
     imp_refs = [q for q in mesh_refs if -struct.unpack_from("<i", c_pl, q)[0] - 1 < len(pk.imports)]
-    if len(imp_refs) != 1:
+    # StaticMesh is the component's first property (index 4): right after the
+    # unversioned header. Components with override materials hold more import
+    # references before the location (Monte Carlo rockfaces)
+    from ..extract.unversioned import Reader
+
+    q_first = None
+    try:
+        r = Reader(c_pl, 0)
+        pres, _ = r.header_full()
+        if pres and pres[0] == 4 and r.p in imp_refs:
+            q_first = r.p
+    except Exception:
+        pass
+    if q_first is None and len(imp_refs) != 1:
         raise ValueError(f"the component's mesh reference is ambiguous ({len(imp_refs)} candidates)")
-    q_mesh = imp_refs[0]
+    q_mesh = q_first if q_first is not None else imp_refs[0]
     adds = []
     for k, (imp, loc) in enumerate(clones):
         na, nc = n0 + 2 * k, n0 + 2 * k + 1
