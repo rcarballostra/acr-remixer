@@ -222,7 +222,11 @@ def load_wp_source(fs: GameFS, lvl: str, step: float = 2.0) -> WPSource:
     stage = SourceStage(
         lvl, loc, _surface(fwd_pk, lvl), centre, width, sorted(notes, key=lambda n: n.s), source_id=source_id
     )
-    baked = next(p for p in fs.index if p.endswith(f"DA_{lvl}BakedData.uasset"))
+    # DA_<level>BakedData, or numbered (Monte Carlo Bollene: ...BakedData1)
+    cands = sorted(p for p in fs.index if re.search(rf"/DA_{re.escape(lvl)}BakedData\d*\.uasset$", p))
+    if not cands:
+        raise ValueError(f"{lvl}: no DA_{lvl}BakedData asset found")
+    baked = next((p for p in cands if p.endswith(f"DA_{lvl}BakedData.uasset")), cands[-1])
     print(
         f"  {lvl}: forward route {fwd_cell.rsplit('/', 1)[-1]} (turn agreement {score:.0%}), "
         f"{sum(v == 'rev' for v in kinds.values())} reverse, {sum(v == 'cut' for v in kinds.values())} cut variants"
