@@ -45,7 +45,15 @@ from . import container_header as CH
 from .iostore_write import ChunkIn, container_header_chunk_id, retarget_container_header, write_container
 from .rename import level_renamer, rename_package
 from .level import decode_components, learn_rules, patched_payload
-from .mesh_clip import clip_mesh_payload, displace_payload, find_lods, mesh_export_index, warp_payload
+from .mesh_clip import (
+    clip_mesh_payload,
+    lower_under,
+    displace_payload,
+    find_lods,
+    mesh_export_index,
+    surface_over,
+    warp_payload,
+)
 from .wp_hash import all_cells_in_top_level, drop_cells, widen_cell_data
 from ..progress import progress, span
 from .foliage import hide_instances, move_hism
@@ -1714,6 +1722,7 @@ def build_wp_stage(
     filler_h = None
     filler_vis = []
     filler_tris = []
+    filler_tris3 = []  # the same triangles in 3D (world m): the filler surface over the road
     if cfg.filler:
         filler_h = _filler_height_field(
             surf,
@@ -1729,6 +1738,23 @@ def build_wp_stage(
             bd_xform=(lambda U: U @ pieces[bd_piece].R.T + pieces[bd_piece].t) if bd_piece is not None else None,
             below=cfg.filler_below,
         )
+        # the filler is coarse (triangles up to ~100 m): a triangle can span a
+        # dip with its corners on both slopes and its face above the road
+        # between them (seen as a smooth green hill over the road): such
+        # triangles' corners are lowered under the road (dropping them left
+        # gaps with sky behind)
+        road_pts = resample(new_cl, 4.0)
+        filler_up = 0
+
+        def _filler_lower(nb_, pv, sh):
+            return lower_under(
+                nb_,
+                lambda P: (P + pv) / 100 + np.r_[sh, 0.0],
+                lambda zw, P: zw * 100 - pv[2],
+                road_pts,
+                cfg.filler_below,
+            )
+
         for name, pivot in bd_pivot.items():
             p = next((x for x in fs.index if x.endswith(f"/{name}.uasset") and "/MeshesTerrain/" in x), None)
             if p is None:
@@ -1755,6 +1781,9 @@ def build_wp_stage(
                 return np.zeros(len(P))
 
             nb, mx = displace_payload(mpk.export_bytes(mpk.exports[mi]), to_h)
+            if isinstance(plan, np.ndarray):  # laid-out tile (a rigid one carries start-area road)
+                nb, n_up = _filler_lower(nb, pivot, plan)
+                filler_up += n_up
             new_pkgs[p] = rewrite_package(mpk, {mi: nb})
             # visual check: final filler vertices (LOD0) in world space
             lod0 = find_lods(nb)[0]
@@ -1771,6 +1800,7 @@ def build_wp_stage(
                 tri_ = tri_[(tri_[:, 0] != tri_[:, 1]) | (tri_[:, 1] != tri_[:, 2])]  # skip hidden ones
                 if len(tri_):
                     filler_tris.append(Wn[tri_][:, :, :2])
+                    filler_tris3.append(Wn[tri_])
         # extra tiles: a reshaped copy of the backdrop mesh each (own package),
         # shown by a clone of its actor in the main level
         if filler_clones:
@@ -1791,6 +1821,8 @@ def build_wp_stage(
                     return filler_h(((P + pv) / 100)[:, :2] + plan) * 100 - pv[2] - P[:, 2]
 
                 nb, _ = displace_payload(mpk.export_bytes(mpk.exports[mi]), to_h_c)
+                nb, n_up = _filler_lower(nb, pivot, sh)
+                filler_up += n_up
                 old_pkg = "/Game/" + p[len("acr/Content/") :].rsplit(".", 1)[0]
                 new_pkg = f"/Game/Stagegen/{cfg.own_level}/F{k_c}/" + old_pkg[len("/Game/") :]
                 data = rename_package(
@@ -1809,6 +1841,7 @@ def build_wp_stage(
                     tri_ = tri_[(tri_[:, 0] != tri_[:, 1]) | (tri_[:, 1] != tri_[:, 2])]
                     if len(tri_):
                         filler_tris.append(Wn[tri_][:, :, :2])
+                        filler_tris3.append(Wn[tri_])
             md = new_pkgs.get(ws.main) or fs.read(ws.main)
             for name, items in by_tile.items():
                 act_i = next(i for i, e in enumerate(main0.exports) if e.name == name)
@@ -1833,17 +1866,15 @@ def build_wp_stage(
             f"filler ground: {len(bd_pivot)} tiles reshaped to the stage height field "
             f"({cfg.filler_below:.1f} m below the stage terrain)"
             + (f", {len(filler_clone_pkgs)} more as cloned actors" if filler_clone_pkgs else "")
+            + (f"; {filler_up} corners lowered under the road" if filler_up else "")
         )
     if filler_vis:
-        Fv = np.vstack(filler_vis)
-        ftree = cKDTree(Fv[:, :2])
         rp = resample(new_cl, 10.0)
         rp_s = arclength(rp)
-        above = []
-        for k_r, p_r in enumerate(rp):
-            ii = ftree.query_ball_point(p_r[:2], 6.0)
-            if ii and Fv[ii, 2].max() > p_r[2] + 1.0:
-                above.append((float(rp_s[k_r]), Fv[ii, 2].max() - p_r[2]))
+        # the filler's surface over each route point (its triangles are big:
+        # corners near the road say little)
+        over = surface_over(np.vstack(filler_tris3), rp) if filler_tris3 else np.full(len(rp), -np.inf)
+        above = [(float(rp_s[k_r]), float(over[k_r])) for k_r in np.flatnonzero(over > 1.0)]
         if above:
             runs, a0, mx_ = [], above[0][0], 0.0
             for (x0, h0), nxt in zip(above, above[1:] + [(None, 0)]):

@@ -98,6 +98,120 @@ def clip_mesh_payload(b: bytes, keep_fn) -> tuple[bytes, dict]:
     return bytes(out), stats
 
 
+def tris_above(T: np.ndarray, pts: np.ndarray, margin: float) -> np.ndarray:
+    """Triangles (T,3,3) whose surface lies above any of the points (N,3) by
+    more than -margin (i.e. higher than point z - margin) where the point is
+    inside the triangle seen from above. Units as given."""
+    from scipy.spatial import cKDTree
+
+    bad = np.zeros(len(T), bool)
+    if not len(T) or not len(pts):
+        return bad
+    C = T[:, :, :2].mean(1)
+    R = np.linalg.norm(T[:, :, :2] - C[:, None], axis=2).max(1)
+    tree = cKDTree(pts[:, :2])
+    for i in np.flatnonzero(R > 0):
+        ii = tree.query_ball_point(C[i], R[i])
+        if not ii:
+            continue
+        q = pts[ii]
+        a, b_, c = T[i]
+        v0, v1, v2 = b_[:2] - a[:2], c[:2] - a[:2], q[:, :2] - a[:2]
+        den = v0[0] * v1[1] - v1[0] * v0[1]
+        if den == 0:
+            continue
+        u = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+        v = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+        inside = (u >= 0) & (v >= 0) & (u + v <= 1)
+        if inside.any():
+            z = a[2] + u * (b_[2] - a[2]) + v * (c[2] - a[2])
+            bad[i] = bool((z[inside] > q[inside, 2] - margin).any())
+    return bad
+
+
+def lower_under(b: bytes, to_world, z_to_local, pts: np.ndarray, margin: float) -> tuple[bytes, int]:
+    """Lower the corners of every triangle whose surface lies above one of
+    the points (N,3, world) until it is `margin` below the lowest point it
+    covers (all LODs). Lowering only moves surfaces down, so no triangle ends
+    up above a point; unlike dropping triangles it leaves no gaps.
+    to_world(P local (N,3)) -> world (N,3); z_to_local(z world, P local) ->
+    local z. Returns (payload, corners lowered)."""
+    from scipy.spatial import cKDTree
+
+    out = bytearray(b)
+    moved = 0
+    tree = cKDTree(pts[:, :2]) if len(pts) else None
+    for lod in find_lods(b):
+        P = np.frombuffer(b, "<f4", 3 * lod.n, lod.pos_off).reshape(-1, 3).astype(np.float64)
+        Wp = to_world(P)
+        ceil = np.full(len(P), np.inf)
+        for off, cnt, w in lod.index_bufs:
+            tri = np.frombuffer(b, "<u4" if w == 4 else "<u2", cnt // w, off).reshape(-1, 3)
+            tri = tri[(tri[:, 0] != tri[:, 1]) | (tri[:, 1] != tri[:, 2])]
+            if tree is None or not len(tri):
+                continue
+            T = Wp[tri]
+            C = T[:, :, :2].mean(1)
+            R = np.linalg.norm(T[:, :, :2] - C[:, None], axis=2).max(1)
+            for i in np.flatnonzero(R > 0):
+                ii = np.asarray(tree.query_ball_point(C[i], R[i]), int)
+                if not len(ii):
+                    continue
+                a, b_, c = T[i]
+                v0, v1, v2 = b_[:2] - a[:2], c[:2] - a[:2], pts[ii, :2] - a[:2]
+                den = v0[0] * v1[1] - v1[0] * v0[1]
+                if den == 0:
+                    continue
+                u = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+                v = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+                inside = (u >= 0) & (v >= 0) & (u + v <= 1)
+                if not inside.any():
+                    continue
+                z = a[2] + u * (b_[2] - a[2]) + v * (c[2] - a[2])
+                q = pts[ii[inside], 2]
+                if (z[inside] > q - margin).any():
+                    lim = float(q.min()) - margin
+                    for vi in tri[i]:
+                        ceil[vi] = min(ceil[vi], lim)
+        low = Wp[:, 2] > ceil
+        if low.any():
+            Wp[low, 2] = ceil[low]
+            P[low, 2] = z_to_local(Wp[low, 2], P[low])
+            out[lod.pos_off : lod.pos_off + 12 * lod.n] = P.astype("<f4").tobytes()
+            moved += int(low.sum())
+    return bytes(out), moved
+
+
+def surface_over(T: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Per point (N,3): the most a triangle (T,3,3) above it (seen from above)
+    lies over the point's z; -inf where no triangle covers it."""
+    from scipy.spatial import cKDTree
+
+    out = np.full(len(pts), -np.inf)
+    if not len(T) or not len(pts):
+        return out
+    C = T[:, :, :2].mean(1)
+    R = np.linalg.norm(T[:, :, :2] - C[:, None], axis=2).max(1)
+    tree = cKDTree(pts[:, :2])
+    for i in np.flatnonzero(R > 0):
+        ii = np.asarray(tree.query_ball_point(C[i], R[i]), int)
+        if not len(ii):
+            continue
+        a, b_, c = T[i]
+        v0, v1, v2 = b_[:2] - a[:2], c[:2] - a[:2], pts[ii, :2] - a[:2]
+        den = v0[0] * v1[1] - v1[0] * v0[1]
+        if den == 0:
+            continue
+        u = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+        v = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+        inside = (u >= 0) & (v >= 0) & (u + v <= 1)
+        if inside.any():
+            z = a[2] + u * (b_[2] - a[2]) + v * (c[2] - a[2])
+            k = ii[inside]
+            out[k] = np.maximum(out[k], z[inside] - pts[k, 2])
+    return out
+
+
 def displace_payload(b: bytes, dz_fn) -> tuple[bytes, float]:
     """Move vertices vertically in every LOD: dz_fn(positions_cm (N,3) mesh-local) -> dz_cm (N,).
     Returns the payload and the largest |dz| applied (cm)."""
