@@ -469,6 +469,18 @@ def _host_twin(fs, n: str, foreign: str, host: str) -> str | None:
     return None
 
 
+def _mesh_prefix(meshes, level: str) -> str:
+    """The name its track tiles and backdrop meshes carry: SM_<prefix>Track...
+    Usually the level name, but not always (Sweden Vargasen's are
+    SM_SweedenS1Vargasen...): the most common prefix in its collision."""
+    import collections
+
+    fams = collections.Counter(
+        f.group(1).decode() for m in meshes if (f := re.match(rb"SM_(.*?)Track\d{4}", m.soft_sub.rsplit(b".", 1)[-1]))
+    )
+    return fams.most_common(1)[0][0] if fams else level
+
+
 def _is_rvt(n: str, level: str) -> bool:
     """A level's runtime virtual texture (…/VirtualTexture(s)/RVT_<level>)."""
     return "/VirtualTexture" in n and n.rsplit("/", 1)[-1] == f"RVT_{level}"
@@ -1044,7 +1056,14 @@ def build_wp_stage(
         keep_road = np.clip((dz_road - ROAD_HALF) / 10.0, 0.0, 1.0)
         return np.where(on_road, dz * keep_road, dz)
 
-    bd_re = re.compile(rf"SM_{lvl}Terrain\d{{4}}$")
+    # mesh name prefix per source level (not always the level name)
+    mprefix = [_mesh_prefix(meshes, lvl)] + [
+        _mesh_prefix(W.read_baked_raw(Package(fs.read(srcs[k].baked)))[0], srcs[k].stage.name)
+        for k in range(1, len(srcs))
+    ]
+    if mprefix[0] != lvl:
+        rep.checks.append(f"meshes of {lvl} are named SM_{mprefix[0]}...")
+    bd_re = re.compile(rf"SM_{re.escape(mprefix[0])}Terrain\d{{4}}$")
     bd_pivot: dict[str, np.ndarray] = {}
 
     # ---- packages
@@ -1069,7 +1088,7 @@ def build_wp_stage(
                 pkg_src[c] = k_src
             foreign_actors[k_src] = {e.name for c in foreign_cells[k_src] for e in pkgs[c].exports}
     rules = learn_rules(pkgs.values())
-    tile_re = re.compile(rf"SM_(?:{'|'.join(re.escape(s.stage.name) for s in srcs)})Track(\d\d)(\d\d)_GEN")
+    tile_re = re.compile(rf"SM_(?:{'|'.join(re.escape(p) for p in mprefix)})Track(\d\d)(\d\d)_GEN")
     # filler ground: the coarse backdrop terrain tiles become ground under the
     # whole new stage (reshaped below to its height field). Tiles that carry a
     # route stretch without track tiles (start/finish areas, roads attached to
@@ -1599,7 +1618,7 @@ def build_wp_stage(
         k_src, (ty, tx) = split_tile_key(key)
         lvl_k = srcs[k_src].stage.name  # the tile's own level (mixing)
         gen_k = f"/{lvl_k}/GeneratedSplits/"
-        stem = f"SM_{lvl_k}Track{ty:02d}{tx:02d}_"
+        stem = f"SM_{mprefix[k_src]}Track{ty:02d}{tx:02d}_"
         for p in sorted(
             x for x in fs.index if gen_k in x and x.rsplit("/", 1)[-1].startswith(stem) and x.endswith(".uasset")
         ):
@@ -1671,7 +1690,7 @@ def build_wp_stage(
     if cfg.hide_unused_tiles and not cfg.debug_no_clip:
         n_un = 0
         for key in sorted(k for k in set(tile_pivot) - set(tile_piece) if split_tile_key(k)[0] == 0):  # the host's
-            stem = f"SM_{lvl}Track{key[0]:02d}{key[1]:02d}_"
+            stem = f"SM_{mprefix[0]}Track{key[0]:02d}{key[1]:02d}_"
             for p in sorted(
                 x for x in fs.index if gen_dir in x and x.rsplit("/", 1)[-1].startswith(stem) and x.endswith(".uasset")
             ):
@@ -1999,7 +2018,7 @@ def build_wp_stage(
         elif re.search(rb"Terrain\d{4}", m.soft_sub):
             if filler_h is not None:
                 mt_ = re.search(rb"Terrain(\d{4})", m.soft_sub)
-                bd_name = f"SM_{lvl}Terrain{mt_.group(1).decode()}"
+                bd_name = f"SM_{mprefix[0]}Terrain{mt_.group(1).decode()}"
                 for c_name, c_sh in filler_clones:  # extra filler tiles (cloned actors): same ground
                     if c_name != bd_name:
                         continue
