@@ -308,6 +308,9 @@ def _filler_height_field(
     return lambda xy: f(np.atleast_2d(xy)[:, :2])
 
 
+_SMC_FIXED = {20: 1, 36: 4, 92: 1}  # StaticMeshComponent property index -> bytes
+
+
 def _component_transforms_for_mesh(pk: Package, mesh_pkg_path: str) -> list:
     """Every placement of the mesh package mesh_pkg_path by a StaticMeshComponent
     in pk (via imported package names -> import map): [(location cm, yaw deg,
@@ -335,13 +338,29 @@ def _component_transforms_for_mesh(pk: Package, mesh_pkg_path: str) -> list:
         if not pres or pres[0] != 4 or q + 4 > len(b) or struct.unpack_from("<i", b, q)[0] not in refs:
             continue
         q += 4
-        if 42 in pres:
-            q += 4 + 4 * struct.unpack_from("<i", b, q)[0]
-        loc = np.array(struct.unpack_from("<3d", b, q)) if 163 in pres else np.zeros(3)
-        q += 24 if 163 in pres else 0
-        yaw = struct.unpack_from("<3d", b, q)[1] if 164 in pres else 0.0
-        q += 24 if 164 in pres else 0
-        scale = np.array(struct.unpack_from("<3d", b, q)) if 165 in pres else np.ones(3)
+        # fixed-size properties seen before the transform (Munster's backdrop
+        # terrain: 20 a byte, 36 a float (250), 92 a bool); any other: skip
+        before = [i for i in pres if 4 < i < 163]
+        if any(i not in _SMC_FIXED and i != 42 for i in before):
+            continue
+        try:
+            for i in before:
+                if i == 42:
+                    n_ov = struct.unpack_from("<i", b, q)[0]
+                    if not 0 <= n_ov <= 256:
+                        raise struct.error("override count")
+                    q += 4 + 4 * n_ov
+                else:
+                    q += _SMC_FIXED[i]
+            loc = np.array(struct.unpack_from("<3d", b, q)) if 163 in pres else np.zeros(3)
+            q += 24 if 163 in pres else 0
+            yaw = struct.unpack_from("<3d", b, q)[1] if 164 in pres else 0.0
+            q += 24 if 164 in pres else 0
+            scale = np.array(struct.unpack_from("<3d", b, q)) if 165 in pres else np.ones(3)
+        except struct.error:
+            continue
+        if not (np.all(np.isfinite(loc)) and np.abs(loc).max() < 1e8 and np.all(np.isfinite(scale))):
+            continue
         out.append((loc, float(yaw), scale))
     return out
 
@@ -585,9 +604,13 @@ def _giant_mesh_components(fs, pk: Package, limit_m: float) -> dict:
     return out
 
 
-def _background_meshes(fs, main: Package) -> list[str]:
+def _background_meshes(fs, main: Package, backdrop_too: bool = False) -> list[str]:
     """Background mesh packages placed by the main level: imported static meshes
-    with BG in the name (SM_S4HafrensSouthBG2, SM_ElatiaExtraBG04, SM_BGSet7_new)."""
+    with BG in the name (SM_S4HafrensSouthBG2, SM_ElatiaExtraBG04, SM_BGSet7_new).
+    backdrop_too: also the backdrop terrain (MeshesTerrain) when it is not
+    recognised as filler (Alsace Munster: its actors are SM_Munster_Terrain_Piece_N,
+    not named after the mesh): left where it was, it reached under the new
+    stage, 1.5 km beside the original tiles, and lay over its finish area."""
     import re as _re
     from ..extract.zen import read_name_batch
 
@@ -595,7 +618,9 @@ def _background_meshes(fs, main: Package) -> list[str]:
     out = []
     for n in names:
         leaf = n.rsplit("/", 1)[-1]
-        if n.startswith("/Game/Environments/") and _re.match(r"SM_.*BG", leaf, _re.I):  # BG, Bg
+        if n.startswith("/Game/Environments/") and (
+            _re.match(r"SM_.*BG", leaf, _re.I) or (backdrop_too and "/MeshesTerrain/" in n)
+        ):  # BG, Bg
             p = "acr/Content/" + n[len("/Game/") :] + ".uasset"
             if p in fs.index:
                 out.append(p)
@@ -1654,14 +1679,39 @@ def build_wp_stage(
     # world space): near the new stage they cut through or float above it
     if cfg.bg_clear > 0:
         cl_tree = cKDTree(new_cl[:, :2])
-        n_bg = 0
-        for p in _background_meshes(fs, main):
+        bg_road = resample(new_cl, 4.0)
+        n_bg = bg_lowered = 0
+        for p in _background_meshes(fs, main, backdrop_too=not cfg.filler):
             places = _component_transforms_for_mesh(main, p)
             if not places:
                 continue
             mpk = Package(fs.read(p))
             mi = mesh_export_index(mpk)
             mb = mpk.export_bytes(mpk.exports[mi])
+            if "/MeshesTerrain/" in p and len(places) == 1:
+                # backdrop terrain is the horizon: hiding it left holes of sky in
+                # the distant hills (Munster); keep it and only push what lies over
+                # the new road under it
+                L, yaw, S = places[0]
+                c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+
+                def to_world(P, L=L, c=c, s=s, S=S):
+                    Q = P * S
+                    return (
+                        np.c_[c * Q[:, 0] - s * Q[:, 1] + L[0], s * Q[:, 0] + c * Q[:, 1] + L[1], Q[:, 2] + L[2]] / 100
+                    )
+
+                try:
+                    nb, n_low = lower_under(
+                        mb, to_world, lambda zw, P, L=L, S=S: (zw * 100 - L[2]) / S[2], bg_road, cfg.filler_below
+                    )
+                except ValueError:
+                    continue
+                if n_low:
+                    new_pkgs[p] = rewrite_package(mpk, {mi: nb})
+                    n_bg += 1
+                    bg_lowered += n_low
+                continue
 
             def far_everywhere(cen, places=places):
                 keep = np.ones(len(cen), bool)
@@ -1686,6 +1736,8 @@ def build_wp_stage(
                 )
         if not n_bg:
             rep.checks.append("background: nothing near the new route")
+        if bg_lowered:
+            rep.checks.append(f"background terrain: {bg_lowered} corners lowered under the new road")
 
     if cfg.hide_unused_tiles and not cfg.debug_no_clip:
         n_un = 0
