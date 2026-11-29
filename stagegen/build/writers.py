@@ -68,8 +68,8 @@ def pacenote_payload(pk: Package, notes: list[NoteOut]) -> tuple[bytes, list[str
                 r.u8()
             elif f == 4:
                 r.fstring()
-            elif f == 5:
-                r.i32()
+            elif f == 5:  # a position (FVector, 3 doubles)
+                r.p += 24
     prefix = d[e.data_offset : count_pos]
     suffix = d[r.p : e.data_offset + e.serial_size]
 

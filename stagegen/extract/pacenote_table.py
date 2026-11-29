@@ -9,10 +9,12 @@ Row layout (unversioned):
     [2] struct { [0] TArray<FName> tokens }   e.g. [Left3, KeepIn]
     [3] uint8/bool flag
     [4] FString  audio/line id (e.g. ES2_SS3_PN_41[0])
-    [5] (unknown, rarely set; 4 bytes)
+    [5] FVector (3 doubles), rarely set (Alsace Munster reverse)
 """
 
 from __future__ import annotations
+
+import struct
 
 from dataclasses import dataclass, field
 
@@ -28,7 +30,7 @@ class PacenoteRow:
     tokens: list[str] = field(default_factory=list)
     flag: int = 0
     line_id: str = ""
-    extra: int = 0
+    extra: tuple | None = None  # field 5: a position (3 doubles), rare
 
 
 def read_pacenote_table(pk: Package) -> list[PacenoteRow]:
@@ -56,8 +58,9 @@ def read_pacenote_table(pk: Package) -> list[PacenoteRow]:
                 row.flag = r.u8()
             elif f == 4:
                 row.line_id = r.fstring()
-            elif f == 5:
-                row.extra = r.i32()
+            elif f == 5:  # a position (FVector, 3 doubles; e.g. Alsace Munster reverse)
+                row.extra = struct.unpack_from("<3d", r.d, r.p)
+                r.p += 24
             else:
                 raise ValueError(f"unexpected pacenote field {f} in {row.row}")
         rows.append(row)
