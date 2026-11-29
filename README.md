@@ -101,9 +101,16 @@ lists the installed stages, each with its own *Uninstall* button.
 
 - **Experimental: mixing stages**, also across rallies: under *Mix in other
   stages*, tick the stages to take road from; the stage picked above is the
-  start and finish, and the search joins pieces of all of them. On the
-  command line, `--concat` drives one whole stage after the other (Hafren
-  South + Hafren North: 16.5 km; see *For developers*).
+  start and finish, and the search joins pieces of all of them. *Drive them
+  whole, one after the other* skips the search and chains the stages end to
+  end (Hafren South + Hafren North: 16.5 km).
+
+![Mixing three rallies: Hafren South with pieces of Elatia and Saverne](docs/gui-mix.png)
+
+A camera tour through that mixed stage (8.9 km), from Welsh forest through an
+Alsace village and Greek scrubland back to Wales:
+
+![Camera tour of a stage mixed from Wales, Greece and Alsace](docs/tour-mix.jpg)
 
 ![A practice sequence: piece 7-11 three times in a row, then once backwards](docs/gui-sequence.png)
 
