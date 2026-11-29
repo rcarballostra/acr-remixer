@@ -493,15 +493,27 @@ def _add_neighbour_tiles(pieces, points, station, pt_rng, grids, mix, cfg, rep) 
         )
 
 
+def _level_tags(level: str) -> list[str]:
+    """Names a level's assets carry: the level name, and for some rallies only
+    the stage part (Alsace: RVT_Saverne, MI_..._RVT_Saverne, not
+    ..._AlsaceS4Saverne)."""
+    m = re.match(r"[A-Z][a-z]+(?:[A-Z][a-z]+)?S\d+(.+)$", level)
+    return [level] + ([m.group(1)] if m and m.group(1) != level else [])
+
+
 def _host_twin(fs, n: str, foreign: str, host: str) -> str | None:
     """The host level's twin of another level's runtime virtual texture or RVT
     grass material (they read the level's ground colours, filled by a volume
     in its main level, which a mixed stage does not have), None for others."""
-    if foreign not in n or not ("/VirtualTextures/" in n or "_RVT_" in n):
+    if not ("/VirtualTextures/" in n or "_RVT_" in n):
         return None
-    for cand in (n.replace(foreign, host), n.replace(foreign, host).replace("Mound", "")):
-        if pkg_name_of_path_exists(fs, cand):
-            return cand
+    for ft in _level_tags(foreign):
+        if ft not in n:
+            continue
+        for ht in _level_tags(host):
+            for cand in (n.replace(ft, ht), n.replace(ft, ht).replace("Mound", "")):
+                if pkg_name_of_path_exists(fs, cand):
+                    return cand
     return None
 
 
@@ -519,7 +531,7 @@ def _mesh_prefix(meshes, level: str) -> str:
 
 def _is_rvt(n: str, level: str) -> bool:
     """A level's runtime virtual texture (…/VirtualTexture(s)/RVT_<level>)."""
-    return "/VirtualTexture" in n and n.rsplit("/", 1)[-1] == f"RVT_{level}"
+    return "/VirtualTexture" in n and n.rsplit("/", 1)[-1] in {f"RVT_{t}" for t in _level_tags(level)}
 
 
 def _rvt_swaps(fs, pk, foreign: str, host: str, host_rvt: str, own_level: str, mat_copies: dict) -> dict:
@@ -530,15 +542,16 @@ def _rvt_swaps(fs, pk, foreign: str, host: str, host_rvt: str, own_level: str, m
     grass in Wales) a copy of it reading the host's RVT (mat_copies:
     {material: copy}, written once by the caller)."""
     out = {}
+    tags = _level_tags(foreign)
     for n in pk.names + pk.imported_package_names():
-        if n in out or foreign not in n:
+        if n in out or not any(t in n for t in tags):
             continue
         h = _host_twin(fs, n, foreign, host)
         if h:
             out[n] = h
         elif _is_rvt(n, foreign):
             out[n] = host_rvt
-        elif "_RVT_" in n and n.endswith(foreign) and n.startswith("/Game/"):
+        elif "_RVT_" in n and any(n.endswith(f"_RVT_{t}") for t in tags) and n.startswith("/Game/"):
             out[n] = mat_copies.setdefault(n, f"/Game/Stagegen/{own_level}/RVT/" + n[len("/Game/") :])
     return out
 
