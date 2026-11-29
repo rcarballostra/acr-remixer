@@ -151,3 +151,8 @@ step: one synthetic connector piece between two real pieces, lofted from
   can't be written here. Retry only with a new idea.
 - **Error when leaving a stage** reported by one user (UE error on exit); not
   reproducible here, details requested.
+- **Track preview maps in the game:** the stage menu and the in-stage map
+  still show the original stage's route. Draw the new route into the map
+  texture (or replace it) when building.
+- **Option to switch pacenotes off entirely** (no co-driver calls), for
+  driving blind or learning a stage by heart.
