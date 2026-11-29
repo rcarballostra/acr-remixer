@@ -267,7 +267,9 @@ def read_baked_full(pk: Package) -> BakedFull:
     r = Reader(d, e.data_offset)
     top_fields = r.header()
     top = d[e.data_offset : r.p]
-    if top_fields != [0, 1, 2, 3]:
+    # fields 0-3: meshes, shapes, (empty), body lists; further fields (Alsace
+    # Munster: 4, 5, 1.3 MB) follow the lists and are kept unchanged in `rest`
+    if top_fields[:4] != [0, 1, 2, 3]:
         raise ValueError(f"unexpected BakedDataContainer layout {top_fields}")
     meshes, head, transform_bytes, _, _ = read_baked_raw(pk)
     # position after the meshes: re-walk them
@@ -312,12 +314,18 @@ def check_baked(pk: Package) -> str:
     r = Reader(bf.rest, 0)
     l1 = _read_list(r)
     l2 = _read_list(r)
-    if r.p != len(bf.rest) - 4 or bf.rest[-4:] != bytes(4):
+    extra_fields = Reader(bf.top, 0).header()[4:]
+    if extra_fields:
+        # further fields after the lists (Alsace Munster: 4, 5 with world
+        # positions, not per mesh), kept byte for byte: not parsed here
+        pass
+    elif r.p != len(bf.rest) - 4 or bf.rest[-4:] != bytes(4):
         raise ValueError(f"index lists end at {r.p}, expected {len(bf.rest) - 4}")
     n = len(bf.meshes)
     if bf.covered != set(range(n)):
         raise ValueError(f"mesh index list covers {len(bf.covered)} indices, {n} meshes")
-    return f"{n} meshes all grouped {[k for k, _, _ in bf.list0_hdr]}, lists {len(l1)}/{len(l2)}, exact size"
+    tail = f", fields {extra_fields} kept" if extra_fields else ", exact size"
+    return f"{n} meshes all grouped {[k for k, _, _ in bf.list0_hdr]}, lists {len(l1)}/{len(l2)}{tail}"
 
 
 def _runs(idx: list[int]) -> list[tuple[int, int]]:
