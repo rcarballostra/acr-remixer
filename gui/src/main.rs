@@ -711,6 +711,24 @@ fn piece_spans(pv: &Preview) -> Vec<Vec<([f64; 3], f64)>> {
         .collect()
 }
 
+/// The stage part of a level name: "AlsaceS4Saverne" -> "Saverne" (as the
+/// backend's sequences name the other stages of a mix).
+fn short_level(level: &str) -> &str {
+    let b = level.as_bytes();
+    for i in 1..b.len().saturating_sub(1) {
+        if b[i] == b'S' && b[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < b.len() {
+                return &level[j..];
+            }
+        }
+    }
+    level
+}
+
 /// Legend name of the k-th piece of a generated stage: its place and source
 /// piece ("2. 7-11r"), numbered because a piece can appear more than once.
 fn piece_label(pv: &Preview, k: usize) -> String {
@@ -1044,12 +1062,25 @@ fn load_preview_file(file: &Path, name: String) -> Result<Preview, String> {
                 .collect()
         })
         .unwrap_or_default();
+    // mixed stages: pieces of the other stages as "Saverne:18-20" (the
+    // backend's --sequence syntax, so "From the shown stage" works for them too)
+    let host = v["pieces"][0]["segment"]
+        .as_str()
+        .and_then(|s| s.split('#').next())
+        .unwrap_or("")
+        .to_string();
     let sequence = v["pieces"]
         .as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|p| {
-                    let id = p["segment"].as_str()?.rsplit('#').next()?.to_string();
+                    let seg = p["segment"].as_str()?;
+                    let (lvl, cut) = seg.rsplit_once('#')?;
+                    let id = if lvl == host {
+                        cut.to_string()
+                    } else {
+                        format!("{}:{cut}", short_level(lvl))
+                    };
                     Some(if p["reversed"].as_bool().unwrap_or(false) {
                         id + "r"
                     } else {
@@ -2349,8 +2380,16 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         append_piece_to_sequence, build_dir, code_levels, forward_pipe_lines, norm_code,
-        parse_source_preview, Prefs, SourcePiece,
+        parse_source_preview, short_level, Prefs, SourcePiece,
     };
+
+    #[test]
+    fn short_level_names() {
+        assert_eq!(short_level("AlsaceS4Saverne"), "Saverne");
+        assert_eq!(short_level("WalesS3HafrenNorth"), "HafrenNorth");
+        assert_eq!(short_level("MonteCarloS1Bollene"), "Bollene");
+        assert_eq!(short_level("odd"), "odd");
+    }
 
     const CODE: &str = "R2:WalesS4HafrenSouth:0-1352,2451-3255,3255-4300,4656-5592:FG-:5751:EU";
 
