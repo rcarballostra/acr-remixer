@@ -273,6 +273,9 @@ sheet, all hands-off.
 - [hiro98 (vale981)](https://github.com/vale981): author
 - [iceone88](https://github.com/iceone88): zlib-compressed IoStore blocks,
   robust reading of the backend's output in the GUI
+- [rcarballostra](https://github.com/rcarballostra): offline drive check of
+  built stages (`stagegen.cli check`: holes, steps and surface under the
+  wheels), which found faults the build's own checks missed
 
 Want to be on this list? See [contributions welcome](#contributing).
 
