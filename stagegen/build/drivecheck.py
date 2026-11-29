@@ -274,10 +274,16 @@ def drive_check(
     ref = s <= road_ref_m
     mats = [col.materials[m] for m in m0[ref] if m >= 0]
     road_mat = max(set(mats), key=mats.count) if mats else None
+    # mixed stages drive on other roads too (Elatia's fine gravel after Wales'
+    # hard gravel): every material under >= 10 % of the route line is road
+    line = [col.materials[m] for m in m0 if m >= 0]
+    road_mats = {road_mat} | {x for x in set(line) if line.count(x) >= 0.1 * max(len(line), 1)}
+    road_mats.discard(None)
+    road_txt = ", ".join(sorted(road_mats, key=lambda x: (x != road_mat, x))) or "?"
     off = np.zeros(len(P), bool)
     for lat in lats:
         has = M[lat] >= 0
-        off[has] |= np.array([col.materials[m] != road_mat for m in M[lat][has]])
+        off[has] |= np.array([col.materials[m] not in road_mats for m in M[lat][has]])
     rep.off_road = [(a_, b_) for a_, b_ in _runs(s, off, gap=1.0) if b_ - a_ >= min_off_road]
     # ground wound the other way round: the underside of a solid to the car,
     # which stops dead driving onto it from correctly wound ground
@@ -305,12 +311,12 @@ def drive_check(
     L.append(
         "surface at the route line: "
         + ", ".join(f"{m} {_pct(v / (rep.length + step))}" for m, v in sorted(share.items(), key=lambda x: -x[1]))
-        + f" (road material: {road_mat}, from the first {road_ref_m:g} m)"
+        + f" (road: {road_txt}; the first {road_ref_m:g} m and anything under >= 10 % of the route)"
     )
     if rep.off_road:
-        L.append(f"WHEELS OFF THE ROAD MATERIAL ({road_mat}) at " + _fmt_runs(rep.off_road))
+        L.append(f"WHEELS OFF THE ROAD MATERIAL ({road_txt}) at " + _fmt_runs(rep.off_road))
     else:
-        L.append(f"wheels: on {road_mat} all the way")
+        L.append(f"wheels: on {road_txt} all the way")
     if rep.upside_down:
         L.append(
             "UPSIDE-DOWN COLLISION under the wheels (wound facing down: the car hits it) at "
