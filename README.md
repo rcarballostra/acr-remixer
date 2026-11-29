@@ -99,10 +99,11 @@ lists the installed stages, each with its own *Uninstall* button.
   join is bent smoothly (up to 45°) and the pacenotes there are made to match;
   sharper joins stay sharp, and the window warns about them.
 
-- **Experimental: both stages of a rally in one** (command line only for
-  now, see *For developers*): the search mixes pieces of the two stages, or
-  `--concat` drives one whole stage after the other (Hafren South + Hafren
-  North: 16.5 km).
+- **Experimental: mixing stages**, also across rallies: under *Mix in other
+  stages*, tick the stages to take road from; the stage picked above is the
+  start and finish, and the search joins pieces of all of them. On the
+  command line, `--concat` drives one whole stage after the other (Hafren
+  South + Hafren North: 16.5 km; see *For developers*).
 
 ![A practice sequence: piece 7-11 three times in a row, then once backwards](docs/gui-sequence.png)
 
@@ -137,7 +138,9 @@ It lists the pieces of the original stage (in metres along its route, `r` =
 backwards) and the foliage settings, so a friend who pastes it and presses
 *Generate* gets exactly the same stage, also with later versions of ACR
 Remixer. A check at the end catches typos, and if a game update changed the
-original stage, the build warns. Codes from version 0.1.x
+original stage, the build warns. Mixed stages get `R3:` codes that name
+every stage used (`R3:WalesS4HafrenSouth+GreeceS3Elatia:0-319,1@9886-11231r,...`;
+`1@` = a piece of the second stage). Codes from version 0.1.x
 (`WalesS4HafrenSouth/4500/1/FGL`) only described the search settings; newer
 versions find a different stage with them.
 
@@ -176,9 +179,9 @@ with shots 30 m before and after every join:
 - **The same piece several times close together** (e.g. a practice sequence):
   where the copies lie side by side at different heights, the edge of the
   higher terrain can show as a steep wall in the distance.
-- **Mixed stages** (two stages of one rally): no share codes yet; the other
-  stage's tapes, spectators and marshals are left out, and far from the road
-  on its stretches the ground uses the host stage's background texture.
+- **Mixed stages:** the other stages' tapes, spectators and marshals are
+  left out, and far from the road on their stretches the ground uses the
+  host stage's background texture.
 
 ---
 
