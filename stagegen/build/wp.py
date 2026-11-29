@@ -112,6 +112,9 @@ class WPConfig:
     # of this other level, unmoved (mixing stages: can one level host another's cells?)
     debug_foreign_level: str | None = None
     giant_mesh_m: float = 400.0  # m: meshes wider than this are scenery, never moved as props
+    # m: main-level meshes longer than this (rockfaces, embankments) are split over
+    # the pieces using them, like their collision, instead of moving whole with one
+    split_mesh_m: float = 150.0
     # m: background (satellite map) mesh hidden this close to the new route. Hidden
     # entirely by default: it stays at the original heights, so beyond any radius its
     # hills float above or sink into the new ground (a plain horizon looks better)
@@ -309,6 +312,20 @@ def _filler_height_field(
 
 
 _SMC_FIXED = {20: 1, 36: 4, 92: 1}  # StaticMeshComponent property index -> bytes
+
+
+def _ue_rot(rot_deg) -> np.ndarray:
+    """UE FRotator (pitch, yaw, roll in degrees) -> 3x3 matrix for row vectors:
+    world = (local * scale) @ M + location (FRotationTranslationMatrix)."""
+    p, y, r = np.radians(np.asarray(rot_deg if rot_deg is not None else np.zeros(3), np.float64))
+    sp, sy, sr, cp, cy, cr = np.sin(p), np.sin(y), np.sin(r), np.cos(p), np.cos(y), np.cos(r)
+    return np.array(
+        [
+            [cp * cy, cp * sy, sp],
+            [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+            [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+        ]
+    )
 
 
 def _component_transforms_for_mesh(pk: Package, mesh_pkg_path: str) -> list:
@@ -804,7 +821,15 @@ def build_wp_stage(
                 g[:, 0] += TILE_SRC * pk_.src  # mixed levels: tile keys carry the source
                 # k's rigid group's tiles: a tile the group shares fills that spot
                 # even if another member brought it
-                ok[np.flatnonzero(m_)] = ~np.isin(g[:, 0] * 100_000 + g[:, 1], group_tile_code[k])
+                has_ = np.isin(g[:, 0] * 100_000 + g[:, 1], group_tile_code[k])
+                # ... and only if k keeps it: there k's tile may belong to a part
+                # of k's source road outside k's stretch, which k clips; both
+                # dropped it and the coarse filler showed through right beside
+                # the road (Monte Carlo Bollene, both sides of a join)
+                if has_.any():
+                    _, ix_k = assign.query(src_xy[has_], pk_.src)
+                    has_[has_] = in_stretch(k, source_station[ix_k])
+                ok[np.flatnonzero(m_)] = ~has_
         return ok
 
     def in_stretch(j, s):
@@ -1269,6 +1294,7 @@ def build_wp_stage(
         return keep, NW, yaw
 
     forest_nobox = [0]
+    giant_split: list = []  # giant meshes carrying the route: (package path, component, mesh path)
     PARK_M = 5000.0  # copies: actors no piece of their layer wants go this far underground
 
     def process(path, pk, layer, payl):
@@ -1295,6 +1321,12 @@ def build_wp_stage(
         pcg_roots: dict[int, np.ndarray] = {}
         pcg_root_comp: dict[int, int] = {}  # foliage owner actor -> its root component export
         giant = _giant_mesh_components(fs, pk, cfg.giant_mesh_m)
+        # long meshes of the main level (rockfaces 200 m long): split over pieces
+        long_ = (
+            {k: v for k, v in _giant_mesh_components(fs, pk, cfg.split_mesh_m).items() if k not in giant}
+            if path == ws.main and not layer and cfg.split_mesh_m > 0
+            else {}
+        )
 
         def put(c, loc, rot, kind=None):
             nonlocal n_moved
@@ -1331,7 +1363,21 @@ def build_wp_stage(
                 if not carries:
                     rep.moved["giant scenery mesh left in place"] += 1
                     continue
+                rot_ = c.rot if c.rot is not None else np.zeros(3)
+                if path == ws.main and not layer:
+                    # several pieces may use parts of it (Monte Carlo rockfaces
+                    # carrying the ground beside the road at a village): one
+                    # clipped copy per piece, like its collision (split per
+                    # triangle); moved whole with one piece, the others' part
+                    # was missing (the filler showed through beside the road)
+                    giant_split.append((path, c, giant[c.export]))
+                    put(c, c.loc / 100 - np.array([0, 0, PARK_M]), rot_)
+                    continue
                 rep.checks.append(f"giant mesh {giant[c.export].rsplit('/', 1)[-1]} carries the route: moved")
+            if c.export in long_ and not (bd_re.match(own_) or tile_re.match(own_)):
+                giant_split.append((path, c, long_[c.export]))
+                put(c, c.loc / 100 - np.array([0, 0, PARK_M]), c.rot if c.rot is not None else np.zeros(3))
+                continue
             owner = ex[c.owner].name if c.owner < len(ex) else ""
             p_m = c.loc / 100
             if c.rule.L == 26:  # runtime virtual texture volume
@@ -1948,6 +1994,84 @@ def build_wp_stage(
             + (f", {len(filler_clone_pkgs)} more as cloned actors" if filler_clone_pkgs else "")
             + (f"; {filler_up} corners lowered under the road" if filler_up else "")
         )
+    if giant_split:
+        # giant meshes carrying the route (main level or cells): per piece a
+        # clipped copy (same rule as their baked collision: nearest piece, prop
+        # lateral limit, ownership), moved with that piece like a tile, shown
+        # by a clone of the actor in the same package (the original is parked
+        # underground)
+        from .zen_clone import add_imports, clone_static_mesh_actors
+
+        n_split = 0
+        mds: dict = {}
+        for path_g, c, mesh_game in giant_split:
+            main0 = pkgs[path_g]
+            lvl_i = next(i for i, e in enumerate(main0.exports) if e.name == "PersistentLevel")
+            md = mds.get(path_g) or new_pkgs.get(path_g) or fs.read(path_g)
+            p = "acr/Content/" + mesh_game[len("/Game/") :] + ".uasset"
+            if p not in fs.index:
+                continue
+            mpk = Package(fs.read(p))
+            mi = mesh_export_index(mpk)
+            mb = mpk.export_bytes(mpk.exports[mi])
+            L_ = c.loc.astype(np.float64)
+            S_ = np.asarray(getattr(c, "scale", None) if getattr(c, "scale", None) is not None else np.ones(3), float)
+            M_ = _ue_rot(c.rot)  # rockfaces are often turned
+            items = []
+            for j in range(len(pieces)):
+                pc_ = pieces[j]
+
+                def keep_j(cen_cm, j=j, lay=pc_.layer):
+                    w = ((cen_cm * S_) @ M_ + L_) / 100
+                    k, d, s, _ = assign(w, layer=lay)
+                    ok = (k == j) & lat_ok(s, d, cfg.prop_lateral)
+                    if ok.any():
+                        ok[ok] = owns(j, w[ok])
+                    return ok
+
+                nb, st = clip_mesh_payload(mb, keep_j)
+                if st["dropped"] >= st["tris"]:
+                    continue
+
+                def local_fn(P, pc_=pc_, j=j):
+                    Wn = (((P * S_) @ M_ + L_) / 100) @ pc_.R.T + pc_.t
+                    if pc_.shears:
+                        Wn = warp(j, Wn)
+                    Wn[:, 2] += seam_dz(j, Wn)
+                    return ((Wn * 100 - L_) @ M_.T) / S_
+
+                nb, _ = warp_payload(nb, local_fn)
+                tag = f"G{n_split + len(items) + 1}"
+                old_pkg = mesh_game
+                new_pkg = f"/Game/Stagegen/{cfg.own_level}/{tag}/" + old_pkg[len("/Game/") :]
+                data = rename_package(
+                    rewrite_package(mpk, {mi: nb}), lambda s_, o=old_pkg, n=new_pkg: n if s_ == o else s_
+                )
+                filler_clone_pkgs.append(
+                    (f"{p}#{tag}", p.replace("/Content/", f"/Content/Stagegen/{cfg.own_level}/{tag}/", 1), data, p)
+                )
+                items.append((new_pkg, j, st["tris"] - st["dropped"]))
+            if not items:
+                continue
+            n_split += len(items)
+
+            md, imps = add_imports(md, [(pkg, pkg.rsplit("/", 1)[-1]) for pkg, _, _ in items])
+            md = clone_static_mesh_actors(
+                md,
+                lvl_i,
+                c.owner,
+                c.export,
+                [(imp, L_) for imp in imps],
+                L_,
+                main0.export_bytes(main0.exports[c.owner]),
+                main0.export_bytes(main0.exports[c.export]),
+            )
+            rep.checks.append(
+                f"giant mesh {mesh_game.rsplit('/', 1)[-1]} carries the route: split over pieces "
+                + ", ".join(f"{j} ({n} tris)" for _, j, n in items)
+            )
+            mds[path_g] = md
+        new_pkgs.update(mds)
     if filler_vis:
         rp = resample(new_cl, 10.0)
         rp_s = arclength(rp)
