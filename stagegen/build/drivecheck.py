@@ -337,7 +337,8 @@ def load_build(build_dir: str):
     if len(utocs) != 1:
         raise SystemExit(f"expected one .utoc in {build_dir}, found {len(utocs)}")
     c = Container(os.path.join(build_dir, utocs[0]))
-    baked = [p for p in c.files if p.endswith("BakedData.uasset")]
+    # numbered too (Monte Carlo: DA_MonteCarloS1BolleneBakedData2)
+    baked = [p for p in c.files if re.search(r"BakedData\d*\.uasset$", p)]
     if not baked:
         raise SystemExit("no baked collision (DA_*BakedData) in the container")
     pk = Package(c.read(baked[0]))
