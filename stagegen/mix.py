@@ -15,8 +15,8 @@ of a foreign level is told apart from the host's by:
   * layers: a foreign level's pieces live in layers after the host's (layer
     = a set of cells; the host's are its own cells and their copies)
 
-Levels of one rally share world coordinates (checked: Hafren North/South),
-so nothing is converted.
+Levels keep their own coordinates and tile grids (one rally shares them;
+other rallies differ): each piece is moved from its own level's frame.
 """
 
 from __future__ import annotations
@@ -66,8 +66,10 @@ class Mix:
 def combine(sources, grids, step: float, min_len: float, max_len: float) -> Mix:
     """Join the levels (WPSource, host first) into one source with cuts and ranges."""
     for g in grids[1:]:
-        if (g.cell, g.x0, g.y0) != (grids[0].cell, grids[0].x0, grids[0].y0):
-            raise ValueError("mixed levels must share the tile grid (levels of one rally)")
+        # each level keeps its own grid (origins differ between rallies); joins
+        # only need the same tile size (pieces turn in steps of 90 degrees)
+        if g.cell != grids[0].cell:
+            raise ValueError(f"mixed levels need the same tile size ({g.cell:.0f} m vs {grids[0].cell:.0f} m)")
     pts = np.vstack([ws.stage.points for ws in sources])
     wid = np.concatenate([ws.stage.width for ws in sources])
     host = sources[0].stage

@@ -661,13 +661,18 @@ def segment_table(stage: SourceStage, ranges: list[Range], cuts: list[Cut]) -> d
     }
 
 
-def tile_search(stage: SourceStage, ranges: list[Range], cuts: list[Cut], cfg: TileSearchConfig) -> TState | None:
+def tile_search(
+    stage: SourceStage, ranges: list[Range], cuts: list[Cut], cfg: TileSearchConfig, finish: int | None = None
+) -> TState | None:
+    """finish: the cut the stage ends at (default: the last one). Mixed levels
+    end at the host's finish: its finish actors and the ground around it (in
+    the host's main level) come with the host."""
     rnd = random.Random(cfg.seed)
     bias = {r.id: rnd.uniform(0, cfg.variety) for r in ranges}
     lo_len = cfg.target_length * (1 - cfg.length_tolerance)
     hi_len = cfg.target_length * (1 + cfg.length_tolerance)
-    last = len(cuts) - 1
-    fin_lens = [cuts[-1].s - cuts[r.a].s for r in ranges if r.b == last]
+    last = len(cuts) - 1 if finish is None else finish
+    fin_lens = [cuts[last].s - cuts[r.a].s for r in ranges if r.b == last]
     min_fin = min(fin_lens) if fin_lens else 0.0
     beam = []
     for r in ranges:

@@ -284,10 +284,10 @@ def _build_wp(a, paks: str) -> int:
                 f"(joins close together): {', '.join(short)}"
             )
     else:
-        # (mixed levels: the joined route starts at the host's start and ends at
-        # the last level's finish; in between only pieces from crossing to
-        # crossing, so the other levels' start/finish areas stay out)
-        best = tile_search(st, ranges, cuts, cfg)
+        # (mixed levels: from the host's start to the host's finish, the other
+        # levels' pieces in between from crossing to crossing: their start and
+        # finish areas, whose ground is in their main levels, stay out)
+        best = tile_search(st, ranges, cuts, cfg, finish=None if mix is None else mix.cut_off[1] - 1)
         if best is not None and mix is not None:
             from .mix import assign_layers
 

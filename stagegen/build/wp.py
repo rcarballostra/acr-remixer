@@ -461,6 +461,32 @@ def _host_twin(fs, n: str, foreign: str, host: str) -> str | None:
     return None
 
 
+def _is_rvt(n: str, level: str) -> bool:
+    """A level's runtime virtual texture (…/VirtualTexture(s)/RVT_<level>)."""
+    return "/VirtualTexture" in n and n.rsplit("/", 1)[-1] == f"RVT_{level}"
+
+
+def _rvt_swaps(fs, pk, foreign: str, host: str, host_rvt: str, own_level: str, mat_copies: dict) -> dict:
+    """{package: package} for a cell of another level: its virtual texture and
+    RVT grass materials point at the host's (filled by the host's volume).
+    The host's twin when there is one (same rally); else the host's RVT
+    itself, and for a grass material without a twin (other rallies: Greek
+    grass in Wales) a copy of it reading the host's RVT (mat_copies:
+    {material: copy}, written once by the caller)."""
+    out = {}
+    for n in pk.names + pk.imported_package_names():
+        if n in out or foreign not in n:
+            continue
+        h = _host_twin(fs, n, foreign, host)
+        if h:
+            out[n] = h
+        elif _is_rvt(n, foreign):
+            out[n] = host_rvt
+        elif "_RVT_" in n and n.endswith(foreign) and n.startswith("/Game/"):
+            out[n] = mat_copies.setdefault(n, f"/Game/Stagegen/{own_level}/RVT/" + n[len("/Game/") :])
+    return out
+
+
 def pkg_name_of_path_exists(fs, pkg_name: str) -> bool:
     """Is there a package with exactly this name (e.g. an un-numbered base)?"""
     rel = pkg_name[len("/Game/") :] if pkg_name.startswith("/Game/") else None
@@ -623,7 +649,8 @@ def build_wp_stage(
     ]
     grp = _rigid_groups(pieces, rep)
     group_list = list({id(g): g for g in grp}.values())  # each rigid group once
-    _add_neighbour_tiles(pieces, src.points, source_station, pt_rng, mix.grids if mix else [grid], mix, cfg, rep)
+    level_grids = mix.grids if mix else [grid]  # tile grid per source level
+    _add_neighbour_tiles(pieces, src.points, source_station, pt_rng, level_grids, mix, cfg, rep)
 
     def warp(j, P):
         """Join smoothing of piece j applied to world points (N,2|3), metres."""
@@ -719,11 +746,16 @@ def build_wp_stage(
         if terrain and not ok.all():
             k_near = piece_of_all[i_all]
             for k in np.unique(k_near[~ok]):
-                m_ = ~ok & (k_near == k)
                 pk_ = pieces[k]
+                if pk_.src != pieces[j].src:
+                    # another level: its ground there may be its backdrop, not
+                    # tiles (start/finish areas); filling the wedge with this
+                    # level's terrain left a raised slab with a cliff edge
+                    continue
+                m_ = ~ok & (k_near == k)
                 # in k's source frame (rigid part; the join smoothing moves a few metres at most)
                 src_xy = (q[m_] - pk_.t[:2]) @ pk_.R[:2, :2]
-                g = grid.of(src_xy)
+                g = level_grids[pk_.src].of(src_xy)  # k's own level's grid (rallies differ)
                 g[:, 0] += TILE_SRC * pk_.src  # mixed levels: tile keys carry the source
                 # k's rigid group's tiles: a tile the group shares fills that spot
                 # even if another member brought it
@@ -786,11 +818,43 @@ def build_wp_stage(
     # reference the host's package (they are written into its baked data)
     src_meshes = [(0, m) for m in meshes]
     if mix is not None:
-        from ..mix import remap_baked_meshes
+        from ..mix import _import_keys, remap_baked_meshes
+        from .rename import export_hash
+        from .zen_clone import add_imports
 
+        # physical materials of the other levels the host lacks (other rallies:
+        # their grass, tarmac, barriers): imported into the host's baked data,
+        # so surfaces keep their grip and sound (before: PM_WallBasic)
+        f_baked = {k: Package(fs.read(srcs[k].baked)) for k in range(1, len(srcs))}
+        host_keys = set(_import_keys(bpk))
+        host_names = {k[0].rsplit("/", 1)[-1] for k in host_keys if k[0].startswith("/Game/")}
+        need = []
+        for fpk_ in f_baked.values():
+            fk_ = _import_keys(fpk_)
+            for m in W.read_baked_full(fpk_).meshes:
+                if m.material_ref < 0:
+                    key = fk_[-m.material_ref - 1]
+                    obj = key[0].rsplit("/", 1)[-1]
+                    if (
+                        key[0].startswith("/Game/")
+                        and key not in host_keys
+                        and obj not in host_names
+                        and key not in need
+                        and export_hash(obj) == key[1]
+                    ):
+                        need.append(key)
+        if need:
+            bpk = Package(add_imports(bpk.d, [(p, p.rsplit("/", 1)[-1]) for p, _ in need])[0])
+            bf = W.read_baked_full(bpk)
+            meshes = bf.meshes
+            src_meshes = [(0, m) for m in meshes]
+            rep.checks.append(
+                f"mixed: {len(need)} physical materials of the other level(s) imported: "
+                + ", ".join(sorted(p.rsplit("/", 1)[-1] for p, _ in need))
+            )
         groups = {k for k, _, _ in bf.list0_hdr}
         for k_src in range(1, len(srcs)):
-            fpk_ = Package(fs.read(srcs[k_src].baked))
+            fpk_ = f_baked[k_src]
             fm_, miss_ = remap_baked_meshes(
                 fpk_, bpk, W.read_baked_full(fpk_).meshes, lvl, groups, bf.list0_hdr[0][0] if bf.list0_hdr else 8
             )
@@ -2245,6 +2309,8 @@ def build_wp_stage(
             # record sits in the streaming grid does not matter)
             tmpl = next(p for p in ws.cells if p not in ws.route_cells).rsplit("/", 1)[1].split(".")[0]
             n_foreign, swapped = 0, set()
+            host_rvt = next((n for n in Package(fs.read(ws.main)).imported_package_names() if _is_rvt(n, lvl)), None)
+            mat_copies: dict = {}
             for (cp, lay), data in sorted(dup_pkgs.items()):
                 src_id = cp.rsplit("/", 1)[1].split(".")[0]
                 new_id = new_cell_id(src_id, 100 + lay)
@@ -2254,7 +2320,12 @@ def build_wp_stage(
                     fl = srcs[k_src].stage.name
                     d_ = rename_package(data, ren_of[lay])
                     fpk = Package(d_)  # imports are by package name + object hash, not in the name map
-                    swap = {n: h for n in fpk.names + fpk.imported_package_names() if (h := _host_twin(fs, n, fl, lvl))}
+                    if host_rvt:
+                        swap = _rvt_swaps(fs, fpk, fl, lvl, host_rvt, cfg.own_level, mat_copies)
+                    else:
+                        swap = {
+                            n: h for n in fpk.names + fpk.imported_package_names() if (h := _host_twin(fs, n, fl, lvl))
+                        }
                     swapped |= set(swap)
                     out_pkgs[key] = (
                         f"acr/Content/Levels/{cfg.own_level}/_Generated_/{new_id}.umap",
@@ -2267,6 +2338,31 @@ def build_wp_stage(
                     out_pkgs[key] = (np_, copy_cell_package(rename_package(data, ren_of[lay]), new_lp, src_id, new_id))
                     copies.append((src_id, new_id))
                 src_of[key] = cp
+            # grass materials of other rallies, reading the host's virtual texture
+            for mat, copy in sorted(mat_copies.items()):
+                mpath = "acr/Content/" + mat[len("/Game/") :] + ".uasset"
+                if mpath not in fs.index:
+                    continue
+                mdata = fs.read(mpath)
+                f_rvt = next(
+                    (n for n in Package(mdata).imported_package_names() if "/VirtualTexture" in n and "/RVT_" in n),
+                    None,
+                )
+                objs = {f_rvt.rsplit("/", 1)[-1]: host_rvt.rsplit("/", 1)[-1]} if f_rvt else None
+
+                def ren_mat(s, mat=mat, copy=copy, f_rvt=f_rvt):
+                    return copy if s == mat else host_rvt if s == f_rvt else s
+
+                out_pkgs[f"{mpath}#RVT"] = (
+                    "acr/Content/" + copy[len("/Game/") :] + ".uasset",
+                    rename_package(mdata, ren_mat, objs),
+                )
+                src_of[f"{mpath}#RVT"] = mpath
+            if mat_copies:
+                rep.checks.append(
+                    f"mixed: {len(mat_copies)} grass materials of other rallies copied to read the host's "
+                    f"virtual texture: {', '.join(sorted(m.rsplit('/', 1)[-1] for m in mat_copies))}"
+                )
             mp, md = out_pkgs[ws.main]
             out_pkgs[ws.main] = (mp, duplicate_cells(md, new_lp, copies))
             rep.checks.append(
