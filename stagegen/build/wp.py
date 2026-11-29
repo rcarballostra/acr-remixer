@@ -1968,6 +1968,24 @@ def build_wp_stage(
             )
         else:
             rep.checks.append("filler ground: below the road everywhere")
+        # slabs beside the road: filler rising steeply over the nearest road
+        # (seen as dark cliffs in the sky; Hafren North near its finish)
+        Vf = np.vstack(filler_vis)
+        rtree = cKDTree(rp[:, :2])
+        d_r, i_r = rtree.query(Vf[:, :2], distance_upper_bound=600.0)
+        ok_r = np.isfinite(d_r)
+        if ok_r.any():
+            rise = Vf[ok_r, 2] - rp[i_r[ok_r], 2]
+            steep = rise / np.maximum(d_r[ok_r], 20.0)  # over the distance from the road
+            bad = np.flatnonzero((rise > 40.0) & (steep > 0.5))
+            if len(bad):
+                w_ = bad[np.argmax(rise[bad])]
+                rep.checks.append(
+                    f"FILLER SLAB (visual): {len(bad)} filler corners rise >40 m at >1:2 from the road; "
+                    f"highest +{rise[w_]:.0f} m at {d_r[ok_r][w_]:.0f} m from {rp_s[i_r[ok_r][w_]]:.0f} m"
+                )
+            else:
+                rep.checks.append("filler ground: no slabs over the road within 600 m")
         # coverage: the filler must reach under the whole stage, or the stage's
         # clipped terrain edges hang in the air (seen from below: floating strips)
         # (inside a filler triangle; the backdrop meshes are coarse, so vertex
