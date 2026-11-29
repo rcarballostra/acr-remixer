@@ -176,7 +176,9 @@ def _out_dir(a) -> str:
     # mixed stages: every level in the name (the GUI's build_dir does the same)
     lv = "+".join([a.level, *(getattr(a, "mix", None) or [])])
     if getattr(a, "concat", False):
-        lv += "_concat"
+        # every stage whole: no seed or length involved (and the sequence it
+        # chose is set before this is called)
+        return os.path.join(a.out, f"{lv}_concat")
     if getattr(a, "sequence", None):
         return os.path.join(a.out, f"{lv}_seq{_seq_tag(a)}")
     uses = getattr(a, "max_uses", 1)
@@ -392,6 +394,8 @@ def _build_wp(a, paks: str) -> int:
         cfg.own_level = _own_name(a)
         if getattr(a, "code", None):
             kind = f"shared {_code_tag(a)}"
+        elif getattr(a, "concat", False):
+            kind = "one after the other"
         elif getattr(a, "sequence", None):
             kind = f"custom {_seq_tag(a)}"
         else:
@@ -411,6 +415,7 @@ def _build_wp(a, paks: str) -> int:
             "foliage": not getattr(a, "no_foliage", False),
             "code": share_code,
             "mix": list(getattr(a, "mix", None) or []),
+            "concat": bool(getattr(a, "concat", False)),
         }
     if getattr(a, "no_forest", False):
         cfg.forest = "hide"

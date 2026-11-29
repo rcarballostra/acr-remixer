@@ -95,6 +95,8 @@ struct Prefs {
     code: String,
     /// experimental: other stages whose roads are mixed in (`--mix`), host = `stage`
     mix: Vec<String>,
+    /// with `mix`: every stage whole, one after the other (`--concat`)
+    concat: bool,
     forest: bool,
     grass: bool,
     foliage: bool,
@@ -142,6 +144,7 @@ impl Default for Prefs {
             sequence: String::new(),
             code: String::new(),
             mix: Vec::new(),
+            concat: false,
             forest: true,
             grass: true,
             foliage: true,
@@ -197,6 +200,11 @@ fn prefs_with_params(base: &Prefs, params: &serde_json::Value) -> Prefs {
                 .collect()
         })
         .unwrap_or_default();
+    p.concat = params["concat"].as_bool().unwrap_or(false);
+    if p.concat {
+        // the backend stores the sequence it chose; --concat finds it again
+        p.use_sequence = false;
+    }
     p
 }
 
@@ -296,6 +304,9 @@ fn build_dir(p: &Prefs, seed: u32) -> PathBuf {
         .chain(p.mix.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join("+");
+    if p.concat && !p.mix.is_empty() {
+        return base.join(format!("{lv}_concat"));
+    }
     if p.use_sequence && !p.sequence.trim().is_empty() {
         return base.join(format!("{lv}_seq{}", seq_tag(&p.sequence)));
     }
@@ -1169,7 +1180,8 @@ impl App {
 
     fn start(&mut self) {
         // a sequence or a share code is one stage
-        let n = if self.using_sequence() || !self.prefs.code.trim().is_empty() {
+        let concat = self.prefs.concat && !self.prefs.mix.is_empty();
+        let n = if self.using_sequence() || concat || !self.prefs.code.trim().is_empty() {
             1
         } else {
             self.prefs.batch.max(1)
@@ -1271,7 +1283,9 @@ impl App {
                 args.push("--mix".into());
                 args.push(m.clone());
             }
-            if p.use_sequence && !p.sequence.trim().is_empty() {
+            if p.concat && !p.mix.is_empty() {
+                args.push("--concat".into());
+            } else if p.use_sequence && !p.sequence.trim().is_empty() {
                 args.push("--sequence".into());
                 args.push(norm_sequence(&p.sequence));
             } else if p.max_uses > 1 {
@@ -1845,6 +1859,13 @@ impl eframe::App for App {
                             }
                         }
                     }
+                    ui.add_enabled_ui(!p.mix.is_empty(), |ui| {
+                        ui.checkbox(&mut p.concat, "Drive them whole, one after the other")
+                            .on_hover_text(
+                                "No search: the stage above, then each ticked stage in that order, \
+                                 joined where the roads meet most gently (Length and Seed are not used)",
+                            );
+                    });
                 });
                 if ui.button("List pieces / inspect stock map")
                     .on_hover_text("Load every source road section, its section IDs and the full elevation profile")
@@ -2371,6 +2392,9 @@ mod tests {
             ..Default::default()
         };
         assert!(build_dir(&p, 1).ends_with("WalesS4HafrenSouth+GreeceS3Elatia_seed1_5000m"));
+        // whole stages one after the other: no seed or length in the name
+        let q = Prefs { concat: true, ..p };
+        assert!(build_dir(&q, 7).ends_with("WalesS4HafrenSouth+GreeceS3Elatia_concat"));
     }
 
     #[test]
