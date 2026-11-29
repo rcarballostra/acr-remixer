@@ -36,18 +36,45 @@ class TileGrid:
 
     @staticmethod
     def from_baked(meshes) -> "TileGrid":
+        # only the level's own track tiles: other meshes with Track<nnnn> in
+        # their name (Monte Carlo's SM_MonSisRockface<X>Track...) number on
+        # another grid and inflated the tiles' bounds: the most common family
+        def family(m):
+            name = m.soft_sub.rsplit(b".", 1)[-1]
+            f = re.match(rb"(.*?)Track\d{4}", name)
+            return f.group(1) if f else None
+
+        tiles_ = [m for m in meshes if TILE_RE.search(m.soft_sub) and len(m.vertices)]
+        fams = collections.Counter(family(m) for m in tiles_)
+        main_fam = fams.most_common(1)[0][0] if fams else None
         bounds: dict[tuple, list] = collections.defaultdict(list)
-        for m in meshes:
+        for m in tiles_:
+            if family(m) != main_fam:
+                continue
             mm = TILE_RE.search(m.soft_sub)
-            if mm and len(m.vertices):
-                v = m.vertices[:, [0, 2, 1]]
-                bounds[(int(mm.group(1)), int(mm.group(2)))].append((v.min(0), v.max(0)))
+            v = m.vertices[:, [0, 2, 1]]
+            bounds[(int(mm.group(1)), int(mm.group(2)))].append((v.min(0), v.max(0)))
         lo = {k: np.min([b[0] for b in v], 0) for k, v in bounds.items()}
         hi = {k: np.max([b[1] for b in v], 0) for k, v in bounds.items()}
-        ext = max(float(max(hi[k][0] - lo[k][0], hi[k][1] - lo[k][1])) for k in lo)
-        cell = round(ext / 10) * 10
-        x0 = collections.Counter(round(lo[k][0] - cell * k[1]) for k in lo).most_common(1)[0][0]
-        y0 = collections.Counter(round(lo[k][1] - cell * k[0]) for k in lo).most_common(1)[0][0]
+        # tile size: the full tiles' extent (median of the biggest quarter; the
+        # single biggest can overhang a few metres and round to the next 10 m)
+        exts = sorted(float(max(hi[k][0] - lo[k][0], hi[k][1] - lo[k][1])) for k in lo)
+        cell = round(float(np.median(exts[-max(3, len(exts) // 4) :])) / 10) * 10
+
+        def best_origin(axis: int, idx: int) -> float:
+            # the origin most tiles fit into: partial tiles at the map's edge
+            # do not start on a cell edge (Monte Carlo has many), so the most
+            # common corner offset alone can be wrong
+            cands = collections.Counter(round(lo[k][axis] - cell * k[idx]) for k in lo)
+
+            def fits(o):
+                return sum(
+                    lo[k][axis] >= o + cell * k[idx] - 2 and hi[k][axis] <= o + cell * (k[idx] + 1) + 2 for k in lo
+                )
+
+            return max(cands, key=lambda o: (fits(o), cands[o]))
+
+        x0, y0 = best_origin(0, 1), best_origin(1, 0)
         g = TileGrid(float(cell), float(x0), float(y0), set(lo))
         bad = [k for k in lo if not (np.all(lo[k][:2] >= g.lo(k) - 2) and np.all(hi[k][:2] <= g.lo(k) + cell + 2))]
         if len(bad) > len(lo) // 4:
