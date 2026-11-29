@@ -61,6 +61,7 @@ def _box_offsets(b: bytes, limit: int, lo, hi, tol: float):
     """Offsets of FBox (min d3, max d3) near lo/hi (cached component bounds)."""
     out = []
     want = np.r_[lo, hi]
+    start = _props_start(b)
     for a in range(8):
         n = (limit - a) // 8
         if n < 6:
@@ -69,7 +70,7 @@ def _box_offsets(b: bytes, limit: int, lo, hi, tol: float):
         with np.errstate(invalid="ignore"):
             c0 = np.flatnonzero(np.abs(arr[: n - 5] - want[0]) < tol)
         for i in c0:
-            if np.all(np.abs(arr[i : i + 6] - want) < tol):
+            if a + 8 * int(i) >= start and np.all(np.abs(arr[i : i + 6] - want) < tol):
                 out.append(a + 8 * int(i))
     return out
 
@@ -161,9 +162,26 @@ def move_hism(b: bytes, root_cm, place) -> tuple[bytes, dict]:
     return bytes(out), st
 
 
+def _props_start(b: bytes) -> int:
+    """Where the property values begin (after the unversioned header): no
+    bounds can lie before it. A component whose one instance sits at its
+    origin let a run of zeros in the header pass for an FBox's min (Monte
+    Carlo Bollene); rewriting it there broke the package (ACR crashed while
+    loading, memcpy with a negative size)."""
+    from ..extract.unversioned import Reader
+
+    try:
+        r = Reader(b, 0)
+        r.header()
+        return r.p
+    except Exception:
+        return 0
+
+
 def _instance_box(b: bytes, limit: int, P):
     """The FBox (min d3, max d3) in the properties that tightly contains P."""
     lo, hi = P.min(0), P.max(0)
+    start = _props_start(b)
     for a in range(8):
         n = (limit - a) // 8
         if n < 6:
@@ -174,6 +192,8 @@ def _instance_box(b: bytes, limit: int, P):
         for i in c0:
             v = arr[i : i + 6]
             k = a + 8 * int(i)
+            if k < start:
+                continue
             if (
                 np.all(v[:3] <= lo + 1)
                 and np.all(v[:3] >= lo - 5000)
