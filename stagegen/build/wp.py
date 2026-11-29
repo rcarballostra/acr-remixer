@@ -914,11 +914,20 @@ def build_wp_stage(
         mt_ = re.search(rb"Track(\d\d)(\d\d)", m.soft_sub)
         return tile_key(k_src, (int(mt_.group(1)), int(mt_.group(2)))) if mt_ else None
 
-    tile_v = np.vstack(
-        [m.vertices[::4, [0, 2, 1]] for m in meshes if re.search(rb"Track\d{4}", m.soft_sub) and len(m.vertices)]
-    )
-    dcov, _ = cKDTree(tile_v[:, :2]).query(src.points[:, :2])
-    uncovered = dcov > 15.0
+    # covered = a track tile's collision lies under the route point (near its
+    # height). A track vertex within 15 m was taken as covered before: at
+    # Hafren North's start the road ran on the backdrop for 60 m past where a
+    # tile edge came that close, and the filler lowered that road 7.5 m.
+    rtree_ = cKDTree(src.points[:, :2])
+    tile_t = []
+    for m in meshes:
+        if not (re.search(rb"Track\d{4}", m.soft_sub) and len(m.indices) >= 3):
+            continue
+        T_ = np.asarray(m.vertices, np.float64)[:, [0, 2, 1]][np.asarray(m.indices, np.int64).reshape(-1, 3)]
+        near_ = rtree_.query(T_.mean(1)[:, :2], distance_upper_bound=12.0)[0] < np.inf
+        tile_t.append(T_[near_])
+    over_ = surface_over(np.vstack(tile_t), src.points) if tile_t else np.full(len(src.points), -np.inf)
+    uncovered = ~((over_ > -3.0) & (over_ < 5.0))
     for i0_, i1_ in pt_rng[1:]:
         uncovered[i0_:i1_] = False  # other levels: their start areas' backdrop is not brought along
     # Dilate uncovered samples by a physical +/-40 m station window.
