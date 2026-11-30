@@ -192,6 +192,14 @@ def select_stage(spec: str, press):
     press("A")
     s = wait_ui(lambda s: "WB_TimeAttackHubLayout_C" in s, 20, "free practice after selecting the stage")
     print(f"selected rally {r}, stage {t}", flush=True)
+    # the menu with the selected stage (its name, route map, elevation)
+    time.sleep(2.0)
+    from acr_harness import shot
+
+    menu = os.path.join(os.environ.get("TEMP", "."), "acrshots", "menu.jpg")
+    os.makedirs(os.path.dirname(menu), exist_ok=True)
+    shot(menu, 1280)
+    print("menu shot", menu, flush=True)
     return s
 
 

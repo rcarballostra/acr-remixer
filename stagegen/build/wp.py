@@ -2765,14 +2765,41 @@ def build_wp_stage(
         import json
         from .tables import STAGE_META, stage_entries
 
+        # the stage menu's route map and elevation profile, drawn from the new
+        # route (the copied menu rows showed the original stage's)
+        menu_tex: dict = {}
+        try:
+            from .menu_map import ELEV_TEMPLATE, MAP_TEMPLATE, elevation_profile, route_map, texture_package
+
+            for suffix, R in (("FullForward", new_cl), ("FullReverse", new_cl[::-1].copy())):
+                folder = f"/Game/Stagegen/{cfg.own_level}/UI/{suffix}"
+                entry = {}
+                for kind, tpl, img in (
+                    ("map", MAP_TEMPLATE, route_map(R[:, :2])),
+                    ("elevation", ELEV_TEMPLATE, elevation_profile(arclength(R), R[:, 2])),
+                ):
+                    pkg, data = texture_package(fs, tpl, img, folder)
+                    key = f"{tpl}#{suffix}-{kind}"
+                    out_pkgs[key] = ("acr/Content/" + pkg[len("/Game/") :] + ".uasset", data)
+                    src_of[key] = tpl
+                    entry[kind] = [pkg, pkg.rsplit("/", 1)[1]]
+                menu_tex[suffix] = entry
+            rep.checks.append("menu: route map and elevation profile drawn for both directions")
+        except Exception as e_:  # the menu then shows the original stage's pictures
+            menu_tex = {}
+            rep.checks.append(f"menu: route map not drawn ({e_})")
+
         meta = {
             "level": lvl,
             "name": cfg.own_level,
             "display": cfg.display_name or f"Stagegen {cfg.own_level}",
             "length_km": round(layout.length / 1000, 2),
             "params": cfg.build_params or {},
+            "menu_textures": menu_tex,
         }
-        _, tnotes = stage_entries(GameFS(paks_dir, include_mods=True), lvl, meta["name"], meta["display"])
+        _, tnotes = stage_entries(
+            GameFS(paks_dir, include_mods=True), lvl, meta["name"], meta["display"], textures=menu_tex
+        )
         with open(os.path.join(out_dir, pak_name + STAGE_META), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=1)
         rep.checks += [f"menu: {n}" for n in tnotes]

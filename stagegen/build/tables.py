@@ -233,6 +233,7 @@ T_LEVELS = DB + "Common/DT_Levels.uasset"
 T_TRACKS = DB + "TrackSelection/DT_Tracks.uasset"
 T_VARIANTS = DB + "TrackSelection/DT_TracksVariants.uasset"
 T_LOCATIONS = DB + "TrackSelection/DT_TracksLocations.uasset"
+T_TEXTURES = DB + "TrackSelection/DT_TracksTextures.uasset"  # row name -> menu picture
 
 
 TABLES_PAK = "pakchunk99-Tables_Stagegen_9_P"  # "_Stagegen_": never read back as source data
@@ -243,24 +244,74 @@ def build_tables(fs, stages: list[dict]) -> tuple[dict, list[str]]:
     """Menu rows for several generated stages ({level, name, display}) on
     top of the tables in `fs` (which should include other mods, e.g. WRCG,
     but not stagegen containers). Returns ({table path: package bytes}, notes)."""
-    tabs = {p: Table(Package(fs.read(p))) for p in (T_LEVELS, T_TRACKS, T_VARIANTS, T_LOCATIONS)}
+    tabs = {p: Table(Package(fs.read(p))) for p in (T_LEVELS, T_TRACKS, T_VARIANTS, T_LOCATIONS, T_TEXTURES)}
     notes = []
     for s in stages:
         notes += _add_stage(
-            tabs[T_LEVELS], tabs[T_TRACKS], tabs[T_VARIANTS], tabs[T_LOCATIONS], s["level"], s["name"], s["display"]
+            tabs[T_LEVELS],
+            tabs[T_TRACKS],
+            tabs[T_VARIANTS],
+            tabs[T_LOCATIONS],
+            s["level"],
+            s["name"],
+            s["display"],
+            tx=tabs[T_TEXTURES],
+            textures=s.get("menu_textures") or {},
         )
     return {p: t.build() for p, t in tabs.items()}, notes
 
 
-def stage_entries(fs, level: str, new: str, display: str, length_km: float = 0) -> tuple[dict, list[str]]:
+def stage_entries(
+    fs, level: str, new: str, display: str, length_km: float = 0, textures: dict | None = None
+) -> tuple[dict, list[str]]:
     """Rows for one generated stage (see build_tables)."""
-    return build_tables(fs, [{"level": level, "name": new, "display": display}])
+    return build_tables(fs, [{"level": level, "name": new, "display": display, "menu_textures": textures or {}}])
 
 
-def _add_stage(lv: Table, tr: Table, va: Table, lo: Table, level: str, new: str, display: str) -> list[str]:
+def _texture_rows(va: Table, tx: Table, variant_row) -> tuple[str, str] | None:
+    """The route map and elevation rows of DT_TracksTextures a variant row
+    shows (<prefix>_VariantMap, <prefix>_Elevation), or None."""
+    rows = {n for n, _ in tx.rows}
+    for k in range(0, len(variant_row) - 7):
+        ni, nn = struct.unpack_from("<ii", variant_row, k)
+        if 0 <= ni < len(va.names) and nn == 0 and va.names[ni].endswith("_VariantMap") and va.names[ni] in rows:
+            prefix = va.names[ni][: -len("_VariantMap")]
+            if prefix + "_Elevation" in rows:
+                return va.names[ni], prefix + "_Elevation"
+    return None
+
+
+def _texture_path(tx: Table, row_name: str) -> tuple[str, str] | None:
+    """(package, asset) a DT_TracksTextures row points at: a /Game/ package
+    name followed by its asset name in the row."""
+    r = tx.row(row_name)
+    found = []
+    for k in range(0, len(r) - 7):
+        ni, nn = struct.unpack_from("<ii", r, k)
+        if 0 <= ni < len(tx.names) and nn == 0:
+            found.append(tx.names[ni])
+    for a, b in zip(found, found[1:]):
+        if a.startswith("/Game/") and a.rsplit("/", 1)[1] == b:
+            return a, b
+    return None
+
+
+def _add_stage(
+    lv: Table,
+    tr: Table,
+    va: Table,
+    lo: Table,
+    level: str,
+    new: str,
+    display: str,
+    tx: Table | None = None,
+    textures: dict | None = None,
+) -> list[str]:
     """Rows for a generated stage /Game/Levels/<new> made from <level>:
     DT_Levels, DT_Tracks, DT_TracksVariants (full forward + reverse) and the
-    location's track list."""
+    location's track list. textures {"FullForward": {"map": [package, asset],
+    "elevation": [...]}, "FullReverse": ...}: the stage's own route map and
+    elevation pictures (new DT_TracksTextures rows), else the original's."""
     notes = []
     lvl_path = f"/Game/Levels/{level}"
     lv_key = (
@@ -280,7 +331,20 @@ def _add_stage(lv: Table, tr: Table, va: Table, lo: Table, level: str, new: str,
     loc_key = tr.handles(src_row, "TracksLocations")[0]
 
     for src_v, suffix, label in ((fwd, "FullForward", "Forward"), (rev, "FullReverse", "Reverse")):
-        row = va.copy_row(src_v, new + suffix, {tr_key: new})
+        ren = {tr_key: new}
+        own = (textures or {}).get(suffix)
+        if tx is not None and own:
+            pair = _texture_rows(va, tx, va.row(src_v))
+            if pair:
+                for src_row, kind in zip(pair, ("map", "elevation")):
+                    old = _texture_path(tx, src_row)
+                    if not old:
+                        continue
+                    new_row = f"{new}{suffix}_{'VariantMap' if kind == 'map' else 'Elevation'}"
+                    tx.copy_row(src_row, new_row, {old[0]: own[kind][0], old[1]: own[kind][1]})
+                    ren[src_row] = new_row
+                notes.append(f"variant {new + suffix}: own route map and elevation ({', '.join(pair)} replaced)")
+        row = va.copy_row(src_v, new + suffix, ren)
         va.replace_texts(
             row,
             [
