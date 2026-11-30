@@ -58,22 +58,51 @@ local function debug_cam_active()            -- the debug camera owns the local 
     return ok and p ~= nil and p:IsValid()
 end
 
+-- direct mode (level opened straight from the main menu, no rally session):
+-- there is no debug camera (ToggleDebugCamera does nothing, forcing cheats on
+-- crashed the game), so the tour views through its own camera actor
+local direct, cam = false, nil
+
+local function spawn_camera()
+    local pc = controller()
+    if not pc then return nil end
+    local GS = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local cls = StaticFindObject("/Script/Engine.CameraActor")
+    local xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 },
+        Scale3D = { X = 1, Y = 1, Z = 1 } }
+    local a = GS:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil, 0) -- 1: always spawn
+    if not (a and a:IsValid()) then return nil end
+    a = GS:FinishSpawningActor(a, xf, 0)
+    if a and a:IsValid() then return a end
+    return nil
+end
+
 local function place(pt)
     -- K2_SetActorLocation (teleport flag) on the game thread moves the debug camera;
     -- K2_TeleportTo silently does nothing here. View from 15 m behind, 6 m up.
     local yaw = math.rad(pt[5])
     local loc = { X = pt[2] - math.cos(yaw) * 1500, Y = pt[3] - math.sin(yaw) * 1500, Z = pt[4] + 600 }
+    local rot = { Pitch = -15, Yaw = pt[5], Roll = 0 }
+    if direct then
+        if not (cam and cam:IsValid()) then return false end
+        cam:K2_SetActorLocationAndRotation(loc, rot, false, {}, true)
+        local pc = controller()
+        if pc then pc:SetViewTargetWithBlend(cam, 0, 0, 0, false) end -- again: the game may take it back
+        return true
+    end
     local sp = FindFirstOf("SpectatorPawn")
     if sp and sp:IsValid() then sp:K2_SetActorLocation(loc, false, {}, true) end
     local d = FindFirstOf("DebugCameraController")
-    if d and d:IsValid() then d:SetControlRotation({ Pitch = -15, Yaw = pt[5], Roll = 0 }) end
+    if d and d:IsValid() then d:SetControlRotation(rot) end
     return true
 end
 
 local function cam_text()
-    local d = FindFirstOf("DebugCameraController")
-    local l = d and d.PlayerCameraManager:GetCameraLocation()
-    return l and string.format("(%.0f, %.0f, %.0f)", l.X / 100, l.Y / 100, l.Z / 100) or "?"
+    local ok, l = pcall(function()
+        if direct then return cam:K2_GetActorLocation() end
+        return FindFirstOf("DebugCameraController").PlayerCameraManager:GetCameraLocation()
+    end)
+    return (ok and l) and string.format("(%.0f, %.0f, %.0f)", l.X / 100, l.Y / 100, l.Z / 100) or "?"
 end
 
 -- tour state machine; ticks every 0.25 s, each tick's work runs on the game thread
@@ -83,10 +112,16 @@ local function step()
     t = t + 1
     if state == "wait_car" then
         -- the start sequence locks the camera: start only once the host says the
-        -- car has driven off the line (it writes ../go.txt)
+        -- car has driven off the line (it writes ../go.txt). "direct" in it: the
+        -- level was opened straight from the main menu (LoadTrace, no rally
+        -- session, no car): start as soon as there is a player controller
         local g = io.open(GO, "r")
-        if g then g:close() end
-        if g and in_car() then
+        direct = false
+        if g then
+            direct = string.find(g:read("*a") or "", "direct") ~= nil
+            g:close()
+        end
+        if g and ((direct and controller()) or in_car()) then
             os.remove(GO)
             points = load_points()
             if points and #points > 0 then
@@ -97,7 +132,17 @@ local function step()
             t = 0
         end
     elseif state == "settle" and t >= 8 then
-        if not debug_cam_active() then console("ToggleDebugCamera") end
+        if direct then
+            local ok, a = pcall(spawn_camera)
+            cam = ok and a or nil
+            print(string.format("[StageTest] direct: own camera %s\n", cam and "spawned" or ("failed: " .. tostring(a))))
+            if not cam then
+                done = true
+                return
+            end
+        elseif not debug_cam_active() then
+            console("ToggleDebugCamera")
+        end
         state, t = "cam", 0
     elseif state == "cam" and t >= 8 then               -- debug camera exists after a moment
         state, i, t = "move", 0, 0

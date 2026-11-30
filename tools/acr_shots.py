@@ -72,6 +72,9 @@ def main():
     ap.add_argument("--timeout", type=float, default=1800)
     ap.add_argument("--prepare", action="store_true", help="only install the mod and write the points")
     ap.add_argument(
+        "--direct", action="store_true", help="the level was opened directly (acr_tour.py): no car to wait for"
+    )
+    ap.add_argument(
         "--points",
         default=None,
         metavar="FILE",
@@ -103,7 +106,9 @@ def main():
     from acr_harness import shot
 
     pos = os.path.getsize(LOG) if os.path.exists(LOG) else 0
-    open(go, "w").close()  # tour starts now (the car must have driven off the start line)
+    # tour starts now (the car must have driven off the start line, or there is none)
+    with open(go, "w") as f:
+        f.write("direct\n" if a.direct else "")
     got, t0 = [], time.time()
     while time.time() - t0 < a.timeout:
         time.sleep(0.1)
