@@ -625,6 +625,21 @@ def _mods_dir(paks: str | None) -> str:
     return os.path.normpath(os.path.join(paks or DEFAULT_PAKS, "~mods"))
 
 
+def ensure_mods_dir(mods: str) -> None:
+    """Create the game's ~mods folder if it is missing (fresh installs have
+    none). Earlier versions then copied every file onto a *file* named ~mods
+    (issue #2) and failed on every later install; such a file is moved aside
+    (it only holds a copy of our own last file)."""
+    if os.path.isfile(mods):
+        k, aside = 1, mods + ".broken"
+        while os.path.exists(aside):
+            k += 1
+            aside = f"{mods}.broken{k}"
+        os.replace(mods, aside)
+        print(f"note: a file named ~mods (left by an earlier failed install) was moved to {aside}")
+    os.makedirs(mods, exist_ok=True)
+
+
 def _install(a) -> int:
     import glob
     import shutil
@@ -634,6 +649,7 @@ def _install(a) -> int:
         print(f"no built container in {a.build_dir}")
         return 1
     mods = _mods_dir(a.paks)
+    ensure_mods_dir(mods)
     base = src[0][:-5]
     name = os.path.basename(base)
     # replace an earlier install of the same stage (same container name)
@@ -641,7 +657,8 @@ def _install(a) -> int:
         os.remove(p)
     for ext in (".utoc", ".ucas", ".pak", ".stagegen.json"):
         if os.path.exists(base + ext):
-            shutil.copy2(base + ext, mods)
+            # the full target path: copying "into" a missing folder made a file of it
+            shutil.copy2(base + ext, os.path.join(mods, name + ext))
             print("installed", os.path.join(mods, name + ext))
     # the map of the stage, for the GUI's list of installed stages (the game ignores it)
     lay = os.path.join(a.build_dir, "layout.json")
