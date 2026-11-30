@@ -1334,10 +1334,10 @@ def build_wp_stage(
         pcg_roots: dict[int, np.ndarray] = {}
         pcg_root_comp: dict[int, int] = {}  # foliage owner actor -> its root component export
         giant = _giant_mesh_components(fs, pk, cfg.giant_mesh_m)
-        # long meshes of the main level (rockfaces 200 m long): split over pieces
+        # long meshes (rockfaces 200 m long; main level and cells): split over pieces
         long_ = (
             {k: v for k, v in _giant_mesh_components(fs, pk, cfg.split_mesh_m).items() if k not in giant}
-            if path == ws.main and not layer and cfg.split_mesh_m > 0
+            if not layer and cfg.split_mesh_m > 0
             else {}
         )
 
@@ -1377,7 +1377,7 @@ def build_wp_stage(
                     rep.moved["giant scenery mesh left in place"] += 1
                     continue
                 rot_ = c.rot if c.rot is not None else np.zeros(3)
-                if path == ws.main and not layer:
+                if not layer:
                     # several pieces may use parts of it (Monte Carlo rockfaces
                     # carrying the ground beside the road at a village): one
                     # clipped copy per piece, like its collision (split per

@@ -87,19 +87,29 @@ def add_imports(d: bytes, new: list[tuple[str, str]]) -> tuple[bytes, list[int]]
     return head + d[header_size:], out
 
 
-def _actor_list(b: bytes, n_exports: int, known: int) -> tuple[int, int]:
+def _actor_list(b: bytes, n_exports: int, known: int, actors: set | None = None) -> tuple[int, int]:
     """(byte offset of the count, count) of the level's actor list: an int32
     count followed by that many export references (index + 1, 0 = none), one
-    of them the actor `known` (an export index)."""
+    of them the actor `known` (an export index). ULevel::Serialize writes it
+    right after the level's properties (TArray<AActor*> Actors).
+    actors: the export indices that are actors of this level (outer = the
+    level); when given, every entry must be one of them or empty, which
+    pins the list down also in small World Partition cells (a few actors;
+    without it at least 8 entries are required)."""
     best = None
+    lo = 1 if actors is not None else 8
+    ok_refs = None if actors is None else np.array(sorted({a + 1 for a in actors} | {0}))
     for k in range(0, len(b) - 8):
         n = struct.unpack_from("<i", b, k)[0]
-        if not (8 <= n <= (len(b) - k - 4) // 4):
+        if not (lo <= n <= (len(b) - k - 4) // 4):
             continue
         A = np.frombuffer(b, "<i4", n, k + 4)
-        if (A >= 0).all() and (A <= n_exports).all() and (A == known + 1).any():
-            if best is None or n > best[1]:
-                best = (k, n)
+        if not ((A >= 0).all() and (A <= n_exports).all() and (A == known + 1).any()):
+            continue
+        if ok_refs is not None and not np.isin(A, ok_refs).all():
+            continue
+        if best is None or n > best[1]:
+            best = (k, n)
     if best is None:
         raise ValueError("actor list of the level not found")
     return best
@@ -172,7 +182,8 @@ def clone_static_mesh_actors(
     # the level's actor list
     pk = Package(d)
     lb = pk.export_bytes(pk.exports[level])
-    k, n = _actor_list(lb, n0, actor)
+    lvl_actors = {i for i, e in enumerate(pk.exports[:n0]) if e.outer == level}
+    k, n = _actor_list(lb, n0, actor, lvl_actors)
     end = k + 4 + 4 * n
     nb = (
         lb[:k]
