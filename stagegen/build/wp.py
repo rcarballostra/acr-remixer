@@ -2796,9 +2796,16 @@ def build_wp_stage(
             "length_km": round(layout.length / 1000, 2),
             "params": cfg.build_params or {},
             "menu_textures": menu_tex,
+            "elevation": [round(float(new_cl[:, 2].min())), round(float(new_cl[:, 2].max()))],
         }
         _, tnotes = stage_entries(
-            GameFS(paks_dir, include_mods=True), lvl, meta["name"], meta["display"], textures=menu_tex
+            GameFS(paks_dir, include_mods=True),
+            lvl,
+            meta["name"],
+            meta["display"],
+            meta["length_km"],
+            textures=menu_tex,
+            elevation=meta["elevation"],
         )
         with open(os.path.join(out_dir, pak_name + STAGE_META), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=1)

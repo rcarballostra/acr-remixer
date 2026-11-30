@@ -257,15 +257,49 @@ def build_tables(fs, stages: list[dict]) -> tuple[dict, list[str]]:
             s["display"],
             tx=tabs[T_TEXTURES],
             textures=s.get("menu_textures") or {},
+            stats={"length_km": s.get("length_km"), "elevation": s.get("elevation")},
         )
     return {p: t.build() for p, t in tabs.items()}, notes
 
 
 def stage_entries(
-    fs, level: str, new: str, display: str, length_km: float = 0, textures: dict | None = None
+    fs,
+    level: str,
+    new: str,
+    display: str,
+    length_km: float = 0,
+    textures: dict | None = None,
+    elevation: list | None = None,
 ) -> tuple[dict, list[str]]:
     """Rows for one generated stage (see build_tables)."""
-    return build_tables(fs, [{"level": level, "name": new, "display": display, "menu_textures": textures or {}}])
+    return build_tables(
+        fs,
+        [
+            {
+                "level": level,
+                "name": new,
+                "display": display,
+                "menu_textures": textures or {},
+                "length_km": length_km,
+                "elevation": elevation,
+            }
+        ],
+    )
+
+
+def set_variant_stats(row: bytearray, length_km: float, z_min: float, z_max: float) -> bool:
+    """The numbers the stage menu shows: length (float, km) followed by the
+    elevation range (two doubles, m). Found by that shape (a length of 0.5-60
+    km, then min < max within -500..5000 m), as the offset depends on the
+    row's struct header. Returns whether it was found."""
+    for k in range(8, len(row) - 20):
+        L = struct.unpack_from("<f", row, k)[0]
+        a, b = struct.unpack_from("<2d", row, k + 4)
+        if 0.5 <= L <= 60 and -500 <= a < b <= 5000 and b - a < 3000 and a == round(a) and b == round(b):
+            struct.pack_into("<f", row, k, float(length_km))
+            struct.pack_into("<2d", row, k + 4, float(round(z_min)), float(round(z_max)))
+            return True
+    return False
 
 
 def _texture_rows(va: Table, tx: Table, variant_row) -> tuple[str, str] | None:
@@ -306,6 +340,7 @@ def _add_stage(
     display: str,
     tx: Table | None = None,
     textures: dict | None = None,
+    stats: dict | None = None,
 ) -> list[str]:
     """Rows for a generated stage /Game/Levels/<new> made from <level>:
     DT_Levels, DT_Tracks, DT_TracksVariants (full forward + reverse) and the
@@ -345,6 +380,10 @@ def _add_stage(
                     ren[src_row] = new_row
                 notes.append(f"variant {new + suffix}: own route map and elevation ({', '.join(pair)} replaced)")
         row = va.copy_row(src_v, new + suffix, ren)
+        if stats and stats.get("length_km") and stats.get("elevation"):
+            z0, z1 = stats["elevation"]
+            if set_variant_stats(row, stats["length_km"], z0, z1):
+                notes.append(f"variant {new + suffix}: {stats['length_km']:.2f} km, {z0:.0f}-{z1:.0f} m")
         va.replace_texts(
             row,
             [
