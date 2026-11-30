@@ -1329,6 +1329,8 @@ def build_wp_stage(
 
     payloads: dict[str, dict[int, bytes]] = collections.defaultdict(dict)
     tile_pivot: dict[tuple, np.ndarray] = {}
+    cov_trees: list = []  # kept trees' new positions (world m), for the coverage check
+    cov_tree_on = [False]  # set per component: is it the forest (PCG trees)?
 
     def place_trees(W, source_yaw, layer=0):
         """Move foliage and compute its orientation from its actual forward axis."""
@@ -1350,6 +1352,8 @@ def build_wp_stage(
                 dd, _ = surf[int(kk)][0].query(NW[m_, :2], distance_upper_bound=15.0)
                 keep[np.flatnonzero(m_)] &= np.isfinite(dd)
         if keep.any():  # park hidden ones among the kept (tight bounds)
+            if cov_tree_on[0]:
+                cov_trees.append(NW[keep].copy())  # for the coverage check (floating trees)
             NW[~keep] = NW[keep].mean(0)
             yaw[~keep] = 0.0
         return keep, NW, yaw
@@ -1538,6 +1542,8 @@ def build_wp_stage(
                 if root is None or _foliage_mode(cfg, own_name, e.name) != "move":
                     continue
                 label = next((v for k, v in TREE_LABELS.items() if own_name.startswith(k)), None)
+                # coverage check: real trees only (not distant stand-ins or ridge treelines)
+                cov_tree_on[0] = label is None and not own_name.startswith(("PCGGrass", "InstancedFoliage"))
                 try:
                     nb, st = move_hism(
                         pk.export_bytes(e),
@@ -1745,6 +1751,28 @@ def build_wp_stage(
 
         return keep
 
+    # visible detailed ground near the road (world m triangles) for the coverage check
+    cov_tree = cKDTree(resample(new_cl, 2.0)[:, :2])
+    cov_detail: list = []
+
+    def collect_ground(nb_, to_world, near_m: float = 40.0):
+        """LOD0 triangles of a finished mesh payload, in world metres, those near
+        the road (hidden ones, collapsed by the clip, skipped)."""
+        lod = find_lods(nb_)[0]
+        Wv = to_world(np.frombuffer(nb_, "<f4", 3 * lod.n, lod.pos_off).reshape(-1, 3).astype(np.float64))
+        for off_, cnt_, w_ in lod.index_bufs:
+            tri_ = np.frombuffer(nb_, "<u4" if w_ == 4 else "<u2", cnt_ // w_, off_).reshape(-1, 3)
+            tri_ = tri_[(tri_[:, 0] != tri_[:, 1]) & (tri_[:, 1] != tri_[:, 2]) & (tri_[:, 0] != tri_[:, 2])]
+            if not len(tri_):
+                continue
+            T_ = Wv[tri_]
+            cen_ = T_.mean(1)
+            rad_ = np.linalg.norm(T_ - cen_[:, None], axis=2).max(1)
+            d_, _ = cov_tree.query(cen_[:, :2], distance_upper_bound=near_m + 50.0)
+            keep_ = d_ < near_m + rad_
+            if keep_.any():
+                cov_detail.append(T_[keep_])
+
     gen_dir = f"/{lvl}/GeneratedSplits/"
     seam_max = 0.0
     # every (layer, tile) gets its own clipped meshes: layer 0 in place, layer k
@@ -1783,6 +1811,7 @@ def build_wp_stage(
 
             nb, mx = warp_payload(nb, local_fn)
             seam_max = max(seam_max, mx / 100)
+            collect_ground(nb, lambda P, pc_=pc_, pv_=pv_: ((P + pv_) / 100) @ pc_.R.T + pc_.t)
             if lay == 0:
                 new_pkgs[p] = rewrite_package(mpk, {mi: nb})
             else:
@@ -2102,6 +2131,7 @@ def build_wp_stage(
                     return ((Wn * 100 - L_) @ M_.T) / S_
 
                 nb, _ = warp_payload(nb, local_fn)
+                collect_ground(nb, lambda P: ((P * S_) @ M_ + L_) / 100)  # the clone stays at L_
                 tag = f"G{n_split + len(items) + 1}"
                 old_pkg = mesh_game
                 new_pkg = f"/Game/Stagegen/{cfg.own_level}/{tag}/" + old_pkg[len("/Game/") :]
@@ -2133,6 +2163,47 @@ def build_wp_stage(
             )
             mds[path_g] = md
         new_pkgs.update(mds)
+    # ---- coverage from above: detailed ground beside the road, filler under it
+    if cov_detail and not cfg.debug_no_clip:
+        from .coverage import Grid, analyse, render_png, report_lines
+
+        lo_c, hi_c = new_cl[:, :2].min(0) - 45.0, new_cl[:, :2].max(0) + 45.0
+        g_det, g_fil = Grid.empty(lo_c, hi_c), Grid.empty(lo_c, hi_c)
+        g_det.add_tris(np.vstack(cov_detail))
+        if filler_tris3:
+            g_fil.add_tris(np.vstack(filler_tris3))
+        route_c = resample(new_cl, 0.5)
+        # start areas without track tiles: the backdrop is the ground there
+        bd_route = []
+        for j_, pc_ in enumerate(pieces):
+            r0_, r1_ = pt_rng[pc_.src]
+            i0_ = max(r0_, int(np.searchsorted(source_station, pc_.sa, side="left")) - 1)
+            i1_ = min(r1_ - 1, int(np.searchsorted(source_station, pc_.sb, side="right")))
+            m_ = unc_ext[i0_ : i1_ + 1]
+            if m_.any() and len(piece_new[j_]) == len(m_):
+                bd_route.append(piece_new[j_][m_])
+        cov, hole_m, over_m = analyse(g_det, g_fil, route_c, backdrop_route=np.vstack(bd_route) if bd_route else None)
+        rep.checks.extend(report_lines(cov))
+        if cov_trees:
+            from .coverage import floating_trees
+
+            runs_t, n_t, top_t = floating_trees(g_det, g_fil, np.vstack(cov_trees), route_c)
+            if n_t:
+                rep.checks.append(
+                    f"COVERAGE: {n_t} trees within 30 m of the road float above the ground (up to {top_t:.0f} m) at "
+                    + ", ".join(f"{a:.0f}-{b:.0f} m ({sd})" for a, b, sd, _, _ in runs_t[:10])
+                    + (f" ... ({len(runs_t)} places)" if len(runs_t) > 10 else "")
+                )
+            else:
+                rep.checks.append("coverage: no floating trees within 30 m of the road")
+        try:
+            png = os.path.join(out_dir, "coverage.png")
+            render_png(png, g_det, g_fil, hole_m, over_m, route_c)
+            rep.checks.append(f"coverage picture: {png}")
+        except Exception as e_:  # a picture, never a reason to lose the build
+            rep.checks.append(f"coverage picture not written: {e_}")
+        del g_det, g_fil, cov_detail[:]
+
     if filler_vis:
         rp = resample(new_cl, 10.0)
         rp_s = arclength(rp)
