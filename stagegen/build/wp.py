@@ -112,9 +112,11 @@ class WPConfig:
     # of this other level, unmoved (mixing stages: can one level host another's cells?)
     debug_foreign_level: str | None = None
     giant_mesh_m: float = 400.0  # m: meshes wider than this are scenery, never moved as props
-    # m: main-level meshes longer than this (rockfaces, embankments) are split over
+    # m: meshes longer than this (rockfaces, embankments) are split over
     # the pieces using them, like their collision, instead of moving whole with one
     split_mesh_m: float = 150.0
+    # at joins, leave terrain to the nearer piece only where its tile really has ground
+    join_terrain_check: bool = True
     # m: background (satellite map) mesh hidden this close to the new route. Hidden
     # entirely by default: it stays at the original heights, so beyond any radius its
     # hills float above or sink into the new ground (a plain horizon looks better)
@@ -806,7 +808,41 @@ def build_wp_stage(
     tile_code = [np.array([int(iy) * 100_000 + int(ix) for iy, ix in pc.tiles], np.int64) for pc in pieces]
     group_tile_code = [np.unique(np.concatenate([tile_code[k] for k in grp[j]])) for j in range(len(pieces))]
 
-    def owns(j, src_pts_m, margin: float = 2.0, terrain: bool = False):
+    _tile_terr: dict = {}
+
+    def tile_terrain_tree(k_src: int):
+        """KD tree (source xy) of the track tiles' collision vertices of a level,
+        road surface included: where its tiles really have ground (their
+        triangles are small: median edge 0.5 m at Monte Carlo and Wales).
+        Without the road a piece's own road counted as "no ground" and the
+        neighbour's terrain stayed over it (steps of 1.5 m at a Bollene join)."""
+        if k_src not in _tile_terr:
+            V = []
+            for ks_, m in src_meshes:
+                if ks_ != k_src or len(m.indices) < 3 or mesh_tile(ks_, m) is None:
+                    continue
+                U2 = m.vertices[:, [0, 2]].astype(np.float64)
+                V.append(U2)
+                # big triangles (road strips: long and thin, corners far apart):
+                # points inside them every ~2 m, so the middle of a road counts
+                T2 = U2[m.indices.reshape(-1, 3)]
+                edge = np.max(np.linalg.norm(T2 - np.roll(T2, 1, axis=1), axis=2), axis=1)
+                for k in np.unique(np.clip(np.ceil(edge[edge > 3.0] / 2.0).astype(int), 2, 64)):
+                    S = T2[(edge > 3.0) & (np.clip(np.ceil(edge / 2.0).astype(int), 2, 64) == k)]
+                    a, b = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
+                    keep = a + b <= k
+                    u, v = a[keep] / k, b[keep] / k
+                    w = 1.0 - u - v
+                    P2 = (
+                        w[None, :, None] * S[:, None, 0]
+                        + u[None, :, None] * S[:, None, 1]
+                        + v[None, :, None] * S[:, None, 2]
+                    )
+                    V.append(P2.reshape(-1, 2))
+            _tile_terr[k_src] = cKDTree(np.vstack(V) if V else np.zeros((1, 2)) + 1e9)
+        return _tile_terr[k_src]
+
+    def owns(j, src_pts_m, margin: float = 2.0, terrain: bool = False, fill: bool = True):
         """Is piece j's road (about) the nearest road to these source points
         once they are moved? terrain=True (tile triangles): also when the
         nearer piece has no tile there. At a join the two pieces' tiles meet
@@ -842,6 +878,18 @@ def build_wp_stage(
                 if has_.any():
                     _, ix_k = assign.query(src_xy[has_], pk_.src)
                     has_[has_] = in_stretch(k, source_station[ix_k])
+                # ... and if that tile has terrain there at all: tile meshes have
+                # gaps where other meshes are the ground (Monte Carlo rockfaces
+                # beside the road); both pieces dropped it, the filler showed
+                # (fill=False: the seam surfaces; filling there pulled the
+                # neighbour's height under props by the road, 1.5 m steps)
+                if has_.any() and cfg.join_terrain_check and fill:
+                    near_t = tile_terrain_tree(pk_.src).query(src_xy[has_], distance_upper_bound=3.0)[0]
+                    # never on the other piece's road: there the gap is its road,
+                    # and a rockface named after a tile (SM_..RockfaceTrack0114b)
+                    # filled it with rock under the wheels (steps of 1.5 m)
+                    on_road = d_all[m_][has_] <= ROAD_HALF + 1.5
+                    has_[has_] = np.isfinite(near_t) | on_road
                 ok[np.flatnonzero(m_)] = ~has_
         return ok
 
@@ -1026,7 +1074,7 @@ def build_wp_stage(
                 sel = (s_ >= pieces[k].sa - cfg.range_ext) & (s_ <= pieces[k].sb + cfg.range_ext)
                 if sel.any():
                     idx = np.flatnonzero(sel)
-                    idx = idx[owns(k, U[idx], terrain=True)]
+                    idx = idx[owns(k, U[idx], terrain=True, fill=False)]
                     if len(idx):
                         pts.append(to_new(k, U[idx]))
         by_group[key] = None
