@@ -211,7 +211,10 @@ class _Assign:
         return k, d, s, idx
 
 
-FOLIAGE_OWNERS = ("PCGPartitionActor", "PCGGrassContainer", "InstancedFoliageActor", "PCGStamp")
+# the PCG forest's actors: PCGPartitionActor, or PCGPartitionGridActor in the
+# Swedish levels (a prefix check for the first one doesn't match the second)
+PCG_FOREST = ("PCGPartitionActor", "PCGPartitionGridActor")
+FOLIAGE_OWNERS = (*PCG_FOREST, "PCGGrassContainer", "InstancedFoliageActor", "PCGStamp")
 # instanced trees in the main level whose root is the world origin (stored as
 # default, so it isn't decoded): their instance positions are world positions
 ROOTLESS_TREES = ("HLODTrees", "BP_TreelinesContainer")
@@ -225,7 +228,7 @@ TREE_LABELS = {
 
 def _foliage_mode(cfg, owner: str, name: str):
     """'move' / 'hide' for an instanced foliage component, None for anything else."""
-    if owner.startswith("PCGPartitionActor"):
+    if owner.startswith(PCG_FOREST):
         return cfg.forest if name.startswith(("HISM_", "ISM_")) else None
     if owner.startswith(ROOTLESS_TREES + ("PCGStamp",)):
         # more trees: the forest's distant HLOD stand-ins (one per real tree),
@@ -3045,7 +3048,7 @@ def verify_wp(
             and not (
                 0 <= pk.exports[i].outer < len(pk.exports)
                 and pk.exports[pk.exports[i].outer].name.startswith(
-                    ("InstancedFoliageActor", "PCGGrassContainer", "PCGPartitionActor", "PCGStamp", *ROOTLESS_TREES)
+                    ("InstancedFoliageActor", "PCGGrassContainer", *PCG_FOREST, "PCGStamp", *ROOTLESS_TREES)
                 )
             )
         ]
