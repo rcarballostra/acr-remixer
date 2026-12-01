@@ -6,10 +6,12 @@
 import sys
 
 # frozen apps ignore PYTHONUNBUFFERED: without this the GUI sees no log until
-# the build ends (stdout is a pipe there)
+# the build ends (stdout is a pipe there). UTF-8: a pipe gets the system code
+# page otherwise (cp932 on Japanese Windows can't write the "·" in stage
+# names, issue #3), and the GUI reads UTF-8.
 for s in (sys.stdout, sys.stderr):
     try:
-        s.reconfigure(line_buffering=True)
+        s.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
 

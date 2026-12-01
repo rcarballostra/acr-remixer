@@ -360,7 +360,7 @@ def load_build(build_dir: str):
                     routes[p.rsplit("/", 1)[-1][:-5]] = np.asarray(sp["CenterSpline"], float)
     lay = os.path.join(build_dir, "layout.json")
     if len(routes) == 2 and os.path.exists(lay):
-        prev = np.asarray(json.load(open(lay))["preview"], float)
+        prev = np.asarray(json.load(open(lay, encoding="utf-8"))["preview"], float)
         if len(prev) > 2:
             zp = resample(prev, 5.0)[:, 2]
 

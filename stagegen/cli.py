@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
 
 from .connector import max_abs_grade
@@ -374,7 +375,7 @@ def _build_wp(a, paks: str) -> int:
     print(f"share code: {share_code}")
     out = _out_dir(a)
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "layout.json"), "w") as f:
+    with open(os.path.join(out, "layout.json"), "w", encoding="utf-8") as f:
         f.write(to_json(layout, {"seed": a.seed, "source": "game", "level": a.level, "share_code": share_code}))
     plot_layout(
         layout, os.path.join(out, "layout.png"), f"{a.level} seed {a.seed}: {layout.length / 1000:.2f} km ({order})", 40
@@ -591,7 +592,7 @@ def _build_impl(a) -> int:
     )
     out = os.path.join(a.out, f"{a.level}_seed{a.seed}")
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "layout.json"), "w") as f:
+    with open(os.path.join(out, "layout.json"), "w", encoding="utf-8") as f:
         f.write(to_json(layout, {"seed": a.seed, "source": "game", "level": a.level}))
     plot_layout(
         layout,
@@ -712,6 +713,13 @@ def _uninstall(a, quiet: bool = False) -> int:
 
 
 def main(argv=None):
+    # stage names contain "·": a console or pipe in a code page that lacks it
+    # (cp932 on Japanese Windows, issue #3) would fail on the first print
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="acr-stagegen")
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate", help="generate a new stage layout")
@@ -879,7 +887,7 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
     tag = "fake" if a.fake else a.location
     base = os.path.join(a.out, f"stage_{tag}_seed{a.seed}")
-    with open(base + ".json", "w") as f:
+    with open(base + ".json", "w", encoding="utf-8") as f:
         f.write(
             to_json(
                 layout,
