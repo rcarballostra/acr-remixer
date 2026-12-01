@@ -310,7 +310,10 @@ def _filler_height_field(
     GR = minimum_filter(GR, size=int(2 * erode_m / cell) + 1)  # +inf away from the road
     H = np.minimum(Ht, GR)
     f = RegularGridInterpolator((gx, gy), H, bounds_error=False, fill_value=None)
-    return lambda xy: f(np.atleast_2d(xy)[:, :2])
+    # beyond the grid the edge heights carry on flat (fill_value=None alone
+    # extrapolates linearly: a far backdrop tile could rise with the last slope)
+    lo_g, hi_g = np.array([gx[0], gy[0]]), np.array([gx[-1], gy[-1]])
+    return lambda xy: f(np.clip(np.atleast_2d(xy)[:, :2], lo_g, hi_g))
 
 
 _SMC_FIXED = {20: 1, 36: 4, 92: 1}  # StaticMeshComponent property index -> bytes
