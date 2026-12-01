@@ -1330,6 +1330,7 @@ def build_wp_stage(
     payloads: dict[str, dict[int, bytes]] = collections.defaultdict(dict)
     tile_pivot: dict[tuple, np.ndarray] = {}
     cov_trees: list = []  # kept trees' new positions (world m), for the coverage check
+    cov_props: list = []  # big props moved: (mesh path, new loc m, rot deg, scale), for the coverage check
     cov_tree_on = [False]  # set per component: is it the forest (PCG trees)?
 
     def place_trees(W, source_yaw, layer=0):
@@ -1393,6 +1394,9 @@ def build_wp_stage(
             else {}
         )
 
+        # big props (rockfaces, embankments, walls) are ground too, for the coverage check
+        cov_big = _giant_mesh_components(fs, pk, 10.0)
+
         def put(c, loc, rot, kind=None):
             nonlocal n_moved
             payl[c.export] = patched_payload(pk, c, loc * 100, rot)
@@ -1400,6 +1404,11 @@ def build_wp_stage(
             n_moved += 1
             if kind:
                 rep.moved[kind if layer == 0 else f"{kind} (copies)"] += 1
+                if c.export in cov_big and kind not in ("track tile", "backdrop terrain", "filler ground"):
+                    sc_ = getattr(c, "scale", None)
+                    cov_props.append(
+                        (cov_big[c.export], np.asarray(loc, float).copy(), rot, np.ones(3) if sc_ is None else sc_)
+                    )
 
         for c in comps:
             own_ = ex[c.owner].name if c.owner < len(ex) else ""
@@ -2164,6 +2173,26 @@ def build_wp_stage(
             mds[path_g] = md
         new_pkgs.update(mds)
     # ---- coverage from above: detailed ground beside the road, filler under it
+    # big props moved with the pieces (rockfaces, embankments, walls): ground too
+    if cov_props and cov_detail:
+        mesh_cache: dict = {}
+        for mesh_game, loc_, rot_, sc_ in cov_props:
+            if mesh_game not in mesh_cache:
+                ap_ = "acr/Content/" + mesh_game[len("/Game/") :] + ".uasset"
+                try:
+                    mp_ = Package(fs.read(ap_))
+                    mesh_cache[mesh_game] = mp_.export_bytes(mp_.exports[mesh_export_index(mp_)])
+                except Exception:
+                    mesh_cache[mesh_game] = None
+            mb_ = mesh_cache[mesh_game]
+            if mb_ is None:
+                continue
+            M_ = _ue_rot(rot_)
+            try:
+                collect_ground(mb_, lambda P, M_=M_, L_=loc_, S_=sc_: ((P * S_) @ M_) / 100 + L_)
+            except Exception:
+                continue
+
     if cov_detail and not cfg.debug_no_clip:
         from .coverage import Grid, analyse, render_png, report_lines
 
@@ -2190,7 +2219,7 @@ def build_wp_stage(
             runs_t, n_t, top_t = floating_trees(g_det, g_fil, np.vstack(cov_trees), route_c)
             if n_t:
                 rep.checks.append(
-                    f"COVERAGE: {n_t} trees within 30 m of the road float above the ground (up to {top_t:.0f} m) at "
+                    f"coverage: {n_t} trees within 30 m of the road possibly above the ground (up to {top_t:.0f} m) at "
                     + ", ".join(f"{a:.0f}-{b:.0f} m ({sd})" for a, b, sd, _, _ in runs_t[:10])
                     + (f" ... ({len(runs_t)} places)" if len(runs_t) > 10 else "")
                 )

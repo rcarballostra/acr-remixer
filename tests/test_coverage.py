@@ -50,7 +50,14 @@ def test_hole_on_the_right_is_found_where_it_is():
     assert len(res.holes) == 1
     s0, s1, side, d0, d1 = res.holes[0]
     assert side == "R" and 78 <= s0 <= 82 and 106 <= s1 <= 111 and 5 <= d0 <= 8 and 18 <= d1 <= 21
-    assert "COVERAGE: no detailed ground" in report_lines(res)[0]
+    assert "possible gaps" in report_lines(res)[0]
+
+
+def test_narrow_strip_at_the_road_edge_is_not_a_hole():
+    det, fil = grids()
+    det.add_tris(ground(skip=(20, 180, 4, 7)))  # a 3 m band along the left verge (spline meshes there)
+    res, _, _ = analyse(det, fil, ROUTE)
+    assert not res.holes
 
 
 def test_filler_above_the_ground_is_found():

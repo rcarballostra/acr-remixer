@@ -111,6 +111,7 @@ def analyse(
     road_half: float = 4.0,
     over_m: float = 0.5,
     backdrop_route: np.ndarray | None = None,
+    min_width: float = 5.0,
 ) -> tuple[Coverage, np.ndarray, np.ndarray]:
     """Cells between road_half and `near` m from the route (route (N,3),
     densely sampled): holes (no detailed ground) and filler more than over_m
@@ -134,6 +135,14 @@ def analyse(
         db, _ = cKDTree(np.asarray(backdrop_route)[:, :2]).query(C[hole], distance_upper_bound=near + 5.0)
         hi = np.flatnonzero(hole)
         hole[hi[(db <= d[hole] + 2.0) & np.isfinite(zf[hole])]] = False
+    # narrow strips (a few metres wide, mostly right at the road edge) are verges
+    # and ditches made of spline meshes, which this does not rasterise: only
+    # patches wider than min_width count (a morphological opening)
+    if min_width > 1 and hole.any():
+        from scipy.ndimage import binary_opening
+
+        k = int(round(min_width / detail.cell))
+        hole = binary_opening(hole.reshape(X.shape), structure=np.ones((k, k), bool)).ravel()
     over = band & np.isfinite(zd) & np.isfinite(zf) & (zf > zd + over_m)
     res = Coverage(hole_cells=int(hole.sum()), over_cells=int(over.sum()), near_cells=int(band.sum()))
     for mask, dst in ((hole, res.holes), (over, res.filler_on_top)):
@@ -186,11 +195,13 @@ def report_lines(res: Coverage, n: int = 8) -> list[str]:
             f" ... ({len(runs)} in all)" if len(runs) > n else ""
         )
 
+    # hints, not verdicts: spline-mesh verges, small rocks and scatter are not
+    # counted as ground (Loutraki: reported gaps looked fine in the game)
     out = []
     if res.holes:
-        out.append("COVERAGE: no detailed ground beside the road at " + fmt(res.holes))
+        out.append("coverage: possible gaps in the detailed ground beside the road at " + fmt(res.holes))
     if res.filler_on_top:
-        out.append("COVERAGE: filler above the detailed ground at " + fmt(res.filler_on_top))
+        out.append("coverage: possibly filler above the detailed ground at " + fmt(res.filler_on_top))
     if not out:
         out.append(f"coverage: detailed ground everywhere beside the road ({res.near_cells} cells of 1 m checked)")
     return out
