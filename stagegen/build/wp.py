@@ -115,6 +115,9 @@ class WPConfig:
     # m: meshes longer than this (rockfaces, embankments) are split over
     # the pieces using them, like their collision, instead of moving whole with one
     split_mesh_m: float = 150.0
+    # giant scenery left in place (distant mountains) is parked when its bottom
+    # would hang above the new stage's ground or it reaches into the new stage
+    park_floating_scenery: bool = True
     # at joins, leave terrain to the nearer piece only where its tile really has ground
     join_terrain_check: bool = True
     # m: background (satellite map) mesh hidden this close to the new route. Hidden
@@ -1364,6 +1367,9 @@ def build_wp_stage(
 
     forest_nobox = [0]
     giant_split: list = []  # giant meshes carrying the route: (package path, component, mesh path)
+    route_tree_new = cKDTree(resample(new_cl, 10.0)[:, :2])  # scenery near the new road
+    route_z_max = float(new_cl[:, 2].max())
+    scenery_log: list = []  # giant scenery left in place or parked (report)
     PARK_M = 5000.0  # copies: actors no piece of their layer wants go this far underground
 
     def process(path, pk, layer, payl):
@@ -1438,6 +1444,25 @@ def build_wp_stage(
                     ok_ = np.isfinite(dg)
                     carries = bool(ok_.any() and (np.abs(Wg[ig[ok_], 2] - src.points[ok_, 2]) < 3.0).sum() >= 5)
                 if not carries:
+                    # distant mountains stood on the original surroundings: their
+                    # lowest edge hangs in the air where the new stage's ground is
+                    # lower (Loutraki: a mountain 8 m from the new road, its bottom
+                    # above the whole route, seen as a sheet in the sky); such
+                    # scenery, and scenery reaching into the new stage, is parked
+                    if (
+                        P_ is not None
+                        and not layer
+                        and cfg.park_floating_scenery
+                        and "servicepark" not in giant[c.export].lower()  # its own scene
+                    ):
+                        d_r, _ = route_tree_new.query(Wg[:, :2])
+                        nm_ = giant[c.export].rsplit("/", 1)[-1]
+                        if Wg[:, 2].min() > route_z_max - 10.0 or d_r.min() < 500.0:
+                            put(c, c.loc / 100 - np.array([0, 0, PARK_M]), c.rot if c.rot is not None else np.zeros(3))
+                            rep.moved["giant scenery parked (would float or cut through)"] += 1
+                            scenery_log.append(f"{nm_} parked (bottom {Wg[:, 2].min():.0f} m, {d_r.min():.0f} m away)")
+                            continue
+                        scenery_log.append(f"{nm_} kept (bottom {Wg[:, 2].min():.0f} m, {d_r.min():.0f} m away)")
                     rep.moved["giant scenery mesh left in place"] += 1
                     continue
                 rot_ = c.rot if c.rot is not None else np.zeros(3)
@@ -1596,6 +1621,8 @@ def build_wp_stage(
     for k_pkg, path in enumerate(pk_paths):  # the host's own cells (layer 0)
         span(0.12, 0.45, k_pkg, len(pk_paths), "moving actors and foliage")
         process(path, pkgs[path], 0, payloads[path])
+    if scenery_log:
+        rep.checks.append(f"scenery: route up to {route_z_max:.0f} m; " + "; ".join(scenery_log))
     # repeated tiles: every cell with something for a layer-k piece gets a copy
     # (not the main level, not the route/gameplay cells: those exist once)
     dup_payloads: dict[tuple, dict] = {}  # (cell path, layer) -> payloads
