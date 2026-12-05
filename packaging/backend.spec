@@ -13,7 +13,7 @@ a = Analysis(
     binaries=[(os.path.join(ROOT, "oodle_shim", "target", "release", "oo2core_shim.dll"), ".")],
     datas=[(os.path.join(ROOT, "stagegen", "build", "empty_mod.pak"), os.path.join("stagegen", "build"))],
     hiddenimports=["scipy.spatial._ckdtree", "scipy.interpolate", "scipy.ndimage"],
-    excludes=["matplotlib", "tkinter", "PIL", "IPython", "pandas", "pytest", "vgamepad"],
+    excludes=["matplotlib", "tkinter", "IPython", "pandas", "pytest", "vgamepad"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
